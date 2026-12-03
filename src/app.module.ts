@@ -5,6 +5,7 @@ import { appConfig } from './config/app.config.js';
 import { authConfig } from './config/auth.config.js';
 import { collaborationConfig } from './config/collaboration.config.js';
 import { livekitConfig } from './config/livekit.config.js';
+import { mailConfig } from './config/mail.config.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { ConferencesModule } from './modules/conferences/conferences.module.js';
 import { DocumentsModule } from './modules/documents/documents.module.js';
@@ -18,7 +19,13 @@ import { PrismaModule } from './prisma/prisma.module.js';
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
-      load: [appConfig, authConfig, livekitConfig, collaborationConfig],
+      load: [
+        appConfig,
+        authConfig,
+        livekitConfig,
+        collaborationConfig,
+        mailConfig,
+      ],
     }),
     ScheduleModule.forRoot(),
     PrismaModule,

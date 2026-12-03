@@ -13,7 +13,7 @@ export default defineConfig({
   ],
   test: {
     include: ['test/**/*.e2e-spec.ts'],
-    setupFiles: ['dotenv/config'],
+    setupFiles: ['dotenv/config', 'test/setup-env.ts'],
     env: {
       COLLABORATION_PORT: '41234',
       COLLABORATION_URL: 'ws://127.0.0.1:41234',

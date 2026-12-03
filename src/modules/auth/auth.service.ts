@@ -1,14 +1,21 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
+  InternalServerErrorException,
+  Logger,
   OnModuleInit,
   UnauthorizedException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import * as argon2 from 'argon2';
 import { randomBytes } from 'node:crypto';
 import { Prisma, User, UserStatus } from '../../generated/prisma/client.js';
+import { PrismaService } from '../../prisma/prisma.service.js';
+import { MailService } from '../mail/mail.service.js';
 import { UsersService } from '../users/users.service.js';
+import { PASSWORD_RESET_TTL_SECONDS } from './auth.constants.js';
 import type { ClientMeta, IssuedTokens } from './auth.types.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
@@ -19,13 +26,20 @@ const ARGON2_OPTIONS = { type: argon2.argon2id } as const;
 
 @Injectable()
 export class AuthService implements OnModuleInit {
+  private readonly logger = new Logger(AuthService.name);
+  private readonly appUrl: string;
   private dummyPasswordHash: string;
 
   constructor(
     private readonly usersService: UsersService,
     private readonly sessionsService: SessionsService,
     private readonly tokensService: TokensService,
-  ) {}
+    private readonly prisma: PrismaService,
+    private readonly mailService: MailService,
+    configService: ConfigService,
+  ) {
+    this.appUrl = configService.getOrThrow<string>('mail.appUrl');
+  }
 
   async onModuleInit(): Promise<void> {
     // Проверка пароля для несуществующего email, чтобы время ответа не выдавало наличие аккаунта.
@@ -102,6 +116,114 @@ export class AuthService implements OnModuleInit {
     return this.sessionsService.revokeAll(userId);
   }
 
+  /**
+   * Всегда завершается без тела, если письма не было.
+   * Ошибка SMTP пробрасывается: на сервере видно, что письмо не ушло.
+   */
+  async requestPasswordReset(email: string): Promise<void> {
+    const user = await this.usersService.findByEmail(email);
+
+    if (!user || user.status !== UserStatus.ACTIVE) {
+      return;
+    }
+
+    const { token, hash } = this.tokensService.createPasswordResetToken();
+    const now = new Date();
+
+    await this.prisma.$transaction([
+      this.prisma.passwordResetToken.updateMany({
+        where: { userId: user.id, usedAt: null },
+        data: { usedAt: now },
+      }),
+      this.prisma.passwordResetToken.create({
+        data: {
+          userId: user.id,
+          tokenHash: hash,
+          expiresAt: new Date(
+            now.getTime() + PASSWORD_RESET_TTL_SECONDS * 1000,
+          ),
+        },
+      }),
+    ]);
+
+    try {
+      await this.mailService.sendPasswordReset(
+        user.email,
+        this.passwordResetUrl(token),
+      );
+    } catch (error) {
+      await this.prisma.passwordResetToken
+        .updateMany({
+          where: { tokenHash: hash, usedAt: null },
+          data: { usedAt: new Date() },
+        })
+        .catch(() => undefined);
+
+      const reason =
+        error instanceof Error ? error.message : 'неизвестная ошибка';
+      this.logger.error(
+        `Не удалось отправить письмо для сброса пароля: ${reason}`,
+      );
+      throw new InternalServerErrorException('Не удалось отправить письмо');
+    }
+  }
+
+  async resetPassword(token: string, password: string): Promise<void> {
+    const tokenHash = this.tokensService.hashPasswordResetToken(token);
+    const now = new Date();
+    const reset = tokenHash
+      ? await this.prisma.passwordResetToken.findUnique({
+          where: { tokenHash },
+          include: { user: true },
+        })
+      : null;
+
+    if (!reset || reset.usedAt || reset.expiresAt <= now) {
+      throw new BadRequestException('Ссылка недействительна или устарела');
+    }
+
+    if (reset.user.status !== UserStatus.ACTIVE) {
+      throw new ForbiddenException('Учётная запись заблокирована');
+    }
+
+    const passwordHash = await argon2.hash(password, ARGON2_OPTIONS);
+
+    await this.prisma.$transaction(async (tx) => {
+      const current = await tx.passwordResetToken.findUnique({
+        where: { id: reset.id },
+        include: { user: true },
+      });
+
+      if (!current || current.usedAt || current.expiresAt <= now) {
+        throw new BadRequestException('Ссылка недействительна или устарела');
+      }
+
+      if (current.user.status !== UserStatus.ACTIVE) {
+        throw new ForbiddenException('Учётная запись заблокирована');
+      }
+
+      const consumed = await tx.passwordResetToken.updateMany({
+        where: { id: current.id, usedAt: null, expiresAt: { gt: now } },
+        data: { usedAt: now },
+      });
+
+      if (consumed.count !== 1) {
+        throw new BadRequestException('Ссылка недействительна или устарела');
+      }
+
+      await tx.user.update({
+        where: { id: current.userId },
+        data: { passwordHash },
+      });
+      await tx.passwordResetToken.updateMany({
+        where: { userId: current.userId, usedAt: null },
+        data: { usedAt: now },
+      });
+    });
+
+    await this.sessionsService.revokeAll(reset.userId);
+  }
+
   private async startSession(
     user: User,
     meta: ClientMeta,
@@ -112,6 +234,18 @@ export class AuthService implements OnModuleInit {
     );
 
     return this.issueTokens(user, sessionId, refreshToken);
+  }
+
+  private passwordResetUrl(token: string): string {
+    const url = new URL(this.appUrl);
+    const prefix = url.pathname.replace(/\/$/, '');
+
+    url.pathname = `${prefix}/reset-password`;
+    url.search = '';
+    url.hash = '';
+    url.searchParams.set('token', token);
+
+    return url.toString();
   }
 
   private async issueTokens(

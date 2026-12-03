@@ -16,11 +16,13 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
+  ApiBadRequestResponse,
   ApiBearerAuth,
   ApiConflictResponse,
   ApiCookieAuth,
   ApiCreatedResponse,
   ApiForbiddenResponse,
+  ApiInternalServerErrorResponse,
   ApiNoContentResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
@@ -46,8 +48,10 @@ import type { AuthUser, ClientMeta, IssuedTokens } from './auth.types.js';
 import { CurrentUser } from './decorators/current-user.decorator.js';
 import { Public } from './decorators/public.decorator.js';
 import { AuthResponseDto } from './dto/auth-response.dto.js';
+import { ForgotPasswordDto } from './dto/forgot-password.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
+import { ResetPasswordDto } from './dto/reset-password.dto.js';
 import { SessionDto } from './dto/session.dto.js';
 import { CsrfGuard } from './guards/csrf.guard.js';
 import { SessionsService } from './sessions.service.js';
@@ -119,6 +123,41 @@ export class AuthController {
     const tokens = await this.authService.login(dto, clientMeta(request));
 
     return this.sendTokens(reply, tokens);
+  }
+
+  @Public()
+  @Post('forgot-password')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 5, ttl: 10 * MINUTE_MS } })
+  @ApiOperation({ summary: 'Письмо со ссылкой для сброса пароля' })
+  @ApiNoContentResponse({
+    description:
+      'Запрос принят. Письмо уходит, только если учётная запись существует и не заблокирована',
+  })
+  @ApiBadRequestResponse({ description: 'Некорректный email' })
+  @ApiInternalServerErrorResponse({ description: 'Письмо не отправлено' })
+  @ApiTooManyRequestsResponse({ description: 'Слишком много запросов' })
+  async forgotPassword(@Body() dto: ForgotPasswordDto): Promise<void> {
+    await this.authService.requestPasswordReset(dto.email);
+  }
+
+  @Public()
+  @Post('reset-password')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 5, ttl: 10 * MINUTE_MS } })
+  @ApiOperation({ summary: 'Новый пароль по одноразовой ссылке' })
+  @ApiNoContentResponse({
+    description: 'Пароль изменён, все сессии отозваны',
+  })
+  @ApiBadRequestResponse({
+    description: 'Ссылка недействительна или пароль не прошёл проверку',
+  })
+  @ApiForbiddenResponse({ description: 'Учётная запись заблокирована' })
+  @ApiTooManyRequestsResponse({ description: 'Слишком много запросов' })
+  async resetPassword(@Body() dto: ResetPasswordDto): Promise<void> {
+    await this.authService.resetPassword(dto.token, dto.password);
   }
 
   @Public()

@@ -8,6 +8,7 @@ import {
   randomBytes,
   timingSafeEqual,
 } from 'node:crypto';
+import { PASSWORD_RESET_TOKEN_PATTERN } from './auth.constants.js';
 import type { AccessTokenPayload } from './auth.types.js';
 
 const REFRESH_SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -70,6 +71,21 @@ export class TokensService {
     }
 
     return { sessionId, hash: this.hashToken(token) };
+  }
+
+  /** Сырой токен уходит только в письмо. В базе хранится SHA-256. */
+  createPasswordResetToken(): { token: string; hash: string } {
+    const token = randomBytes(32).toString('base64url');
+
+    return { token, hash: this.hashToken(token) };
+  }
+
+  hashPasswordResetToken(token: string): string | null {
+    if (!PASSWORD_RESET_TOKEN_PATTERN.test(token)) {
+      return null;
+    }
+
+    return this.hashToken(token);
   }
 
   /** CSRF-токен привязан к refresh token, поэтому подбросить свой cookie недостаточно. */

@@ -1,3 +1,4 @@
+import { ConfigService } from '@nestjs/config';
 import {
   FastifyAdapter,
   NestFastifyApplication,
@@ -6,18 +7,22 @@ import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { AppModule } from '../src/app.module.js';
 import { setupApp } from '../src/app.setup.js';
+import { MailService } from '../src/modules/mail/mail.service.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 
 const EMAIL_DOMAIN = 'e2e.vks.test';
 const PASSWORD = 'correct-horse-battery';
+const NEXT_PASSWORD = 'replacement-horse-battery';
 
 let app: NestFastifyApplication;
 let prisma: PrismaService;
 let prefix: string;
 let ipCounter = 0;
+const passwordResets: { to: string; resetUrl: string }[] = [];
+let mailFailure: Error | null = null;
 
 // Каждый «клиент» получает свой IP, чтобы rate limiting не мешал соседним тестам.
 function nextIp(): string {
@@ -74,6 +79,30 @@ function login(email: string, password = PASSWORD, ip = nextIp()) {
   });
 }
 
+function forgotPassword(email: string, ip = nextIp()) {
+  return app.inject({
+    method: 'POST',
+    url: `/${prefix}/auth/forgot-password`,
+    remoteAddress: ip,
+    payload: { email },
+  });
+}
+
+function resetPassword(token: string, password = NEXT_PASSWORD, ip = nextIp()) {
+  return app.inject({
+    method: 'POST',
+    url: `/${prefix}/auth/reset-password`,
+    remoteAddress: ip,
+    payload: { token, password },
+  });
+}
+
+function resetTokens(email: string): string[] {
+  return passwordResets
+    .filter((message) => message.to === email)
+    .map((message) => new URL(message.resetUrl).searchParams.get('token')!);
+}
+
 function refresh(session: Pick<Session, 'refreshToken' | 'csrfToken'>) {
   return app.inject({
     method: 'POST',
@@ -95,7 +124,18 @@ function getMe(accessToken: string) {
 beforeAll(async () => {
   const moduleRef = await Test.createTestingModule({
     imports: [AppModule],
-  }).compile();
+  })
+    .overrideProvider(MailService)
+    .useValue({
+      sendPasswordReset: async (to: string, resetUrl: string) => {
+        if (mailFailure) {
+          throw mailFailure;
+        }
+
+        passwordResets.push({ to, resetUrl });
+      },
+    })
+    .compile();
 
   app = moduleRef.createNestApplication<NestFastifyApplication>(
     new FastifyAdapter(),
@@ -107,6 +147,10 @@ beforeAll(async () => {
 
   prisma = app.get(PrismaService);
   prefix = process.env.API_PREFIX!.replace(/^\/+|\/+$/g, '');
+});
+
+afterEach(() => {
+  mailFailure = null;
 });
 
 afterAll(async () => {
@@ -232,6 +276,150 @@ describe('вход', () => {
     });
 
     expect(response.statusCode).toBe(401);
+  });
+});
+
+describe('сброс пароля', () => {
+  it('не сообщает, есть ли такой email, и не шлёт письмо заблокированному', async () => {
+    const email = uniqueEmail();
+    const before = passwordResets.length;
+    await register(email);
+    await prisma.user.update({
+      where: { email },
+      data: { status: 'BLOCKED' },
+    });
+
+    const unknown = await forgotPassword(uniqueEmail());
+    const blocked = await forgotPassword(email);
+
+    expect(unknown.statusCode).toBe(204);
+    expect(blocked.statusCode).toBe(204);
+    expect(unknown.body).toBe('');
+    expect(passwordResets).toHaveLength(before);
+  });
+
+  it('кладёт в письмо одноразовую ссылку и хранит только хеш токена', async () => {
+    const email = uniqueEmail();
+    const session = toSession(await register(email));
+
+    const response = await forgotPassword(`  ${email.toUpperCase()} `);
+
+    expect(response.statusCode).toBe(204);
+    const [token] = resetTokens(email);
+    const url = new URL(
+      passwordResets.findLast((message) => message.to === email)!.resetUrl,
+    );
+    const appUrl = new URL(
+      app.get(ConfigService).getOrThrow<string>('mail.appUrl'),
+    );
+    const prefixPath = appUrl.pathname.replace(/\/$/, '');
+    expect(url.origin).toBe(appUrl.origin);
+    expect(url.pathname).toBe(`${prefixPath}/reset-password`);
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+    const stored = await prisma.passwordResetToken.findFirstOrThrow({
+      where: { userId: session.userId },
+    });
+    expect(stored.tokenHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(stored.tokenHash).not.toContain(token);
+    expect(stored.usedAt).toBeNull();
+    expect(stored.expiresAt.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it('меняет пароль, гасит ссылку и отзывает все сессии', async () => {
+    const email = uniqueEmail();
+    const first = toSession(await register(email));
+    const second = toSession(await login(email));
+    await forgotPassword(email);
+    const token = resetTokens(email).at(-1)!;
+
+    const response = await resetPassword(token);
+
+    expect(response.statusCode).toBe(204);
+    expect((await login(email, PASSWORD)).statusCode).toBe(401);
+    expect((await login(email, NEXT_PASSWORD)).statusCode).toBe(200);
+    expect((await refresh(first)).statusCode).toBe(401);
+    expect((await refresh(second)).statusCode).toBe(401);
+    expect((await getMe(first.accessToken)).statusCode).toBe(401);
+    expect((await resetPassword(token)).statusCode).toBe(400);
+
+    const user = await prisma.user.findUniqueOrThrow({ where: { email } });
+    expect(user.passwordHash).toMatch(/^\$argon2id\$/);
+  });
+
+  it('повторный запрос гасит предыдущую ссылку', async () => {
+    const email = uniqueEmail();
+    await register(email);
+    await forgotPassword(email);
+    await forgotPassword(email);
+    const [first, second] = resetTokens(email);
+
+    expect((await resetPassword(first)).statusCode).toBe(400);
+    expect((await resetPassword(second)).statusCode).toBe(204);
+    expect((await login(email, NEXT_PASSWORD)).statusCode).toBe(200);
+  });
+
+  it('не принимает просроченную ссылку и не меняет пароль заблокированному', async () => {
+    const expiredEmail = uniqueEmail();
+    const expiredUser = toSession(await register(expiredEmail));
+    await forgotPassword(expiredEmail);
+    await prisma.passwordResetToken.updateMany({
+      where: { userId: expiredUser.userId },
+      data: { expiresAt: new Date(Date.now() - 1000) },
+    });
+
+    const expired = await resetPassword(resetTokens(expiredEmail).at(-1)!);
+    expect(expired.statusCode).toBe(400);
+    expect(expired.json().message).toBe('Ссылка недействительна или устарела');
+    expect((await login(expiredEmail)).statusCode).toBe(200);
+
+    const blockedEmail = uniqueEmail();
+    const blockedUser = toSession(await register(blockedEmail));
+    const hashBefore = (
+      await prisma.user.findUniqueOrThrow({ where: { email: blockedEmail } })
+    ).passwordHash;
+    await forgotPassword(blockedEmail);
+    await prisma.user.update({
+      where: { id: blockedUser.userId },
+      data: { status: 'BLOCKED' },
+    });
+
+    const blocked = await resetPassword(resetTokens(blockedEmail).at(-1)!);
+    expect(blocked.statusCode).toBe(403);
+    const hashAfter = (
+      await prisma.user.findUniqueOrThrow({ where: { email: blockedEmail } })
+    ).passwordHash;
+    expect(hashAfter).toBe(hashBefore);
+  });
+
+  it('валидирует тело и ограничивает частоту', async () => {
+    const invalidEmail = await forgotPassword('not-an-email');
+    const invalidToken = await resetPassword('short', 'short');
+    expect(invalidEmail.statusCode).toBe(400);
+    expect(invalidToken.statusCode).toBe(400);
+
+    const ip = nextIp();
+    const statuses: number[] = [];
+
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      statuses.push((await forgotPassword(uniqueEmail(), ip)).statusCode);
+    }
+
+    expect(statuses.slice(0, 5)).toEqual([204, 204, 204, 204, 204]);
+    expect(statuses[5]).toBe(429);
+  });
+
+  it('сообщает, если почтовый сервер не принял письмо', async () => {
+    const email = uniqueEmail();
+    await register(email);
+    mailFailure = new Error('Invalid login: 535 5.7.8');
+
+    const response = await forgotPassword(email);
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json().message).toBe('Не удалось отправить письмо');
+    expect(JSON.stringify(response.json())).not.toContain('535');
+    expect(resetTokens(email)).toHaveLength(0);
   });
 });
 

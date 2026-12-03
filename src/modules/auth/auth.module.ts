@@ -5,6 +5,7 @@ import { JwtModule } from '@nestjs/jwt';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { PrismaModule } from '../../prisma/prisma.module.js';
 import { ConferencesModule } from '../conferences/conferences.module.js';
+import { MailModule } from '../mail/mail.module.js';
 import { UsersModule } from '../users/users.module.js';
 import { ACCESS_TOKEN_TTL_SECONDS } from './auth.constants.js';
 import { AuthController } from './auth.controller.js';
@@ -18,6 +19,7 @@ import { TokensService } from './tokens.service.js';
   imports: [
     PrismaModule,
     UsersModule,
+    MailModule,
     forwardRef(() => ConferencesModule),
     ThrottlerModule.forRoot({ throttlers: [{ ttl: 60_000, limit: 30 }] }),
     JwtModule.registerAsync({
