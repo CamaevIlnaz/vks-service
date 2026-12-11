@@ -6,11 +6,13 @@ import { authConfig } from './config/auth.config.js';
 import { collaborationConfig } from './config/collaboration.config.js';
 import { livekitConfig } from './config/livekit.config.js';
 import { mailConfig } from './config/mail.config.js';
+import { recordingsConfig } from './config/recordings.config.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { ConferencesModule } from './modules/conferences/conferences.module.js';
 import { DocumentsModule } from './modules/documents/documents.module.js';
 import { MediaModule } from './modules/media/media.module.js';
 import { MeetingsModule } from './modules/meetings/meetings.module.js';
+import { RecordingsModule } from './modules/recordings/recordings.module.js';
 import { RoomsModule } from './modules/rooms/rooms.module.js';
 import { UsersModule } from './modules/users/users.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
@@ -25,6 +27,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
         livekitConfig,
         collaborationConfig,
         mailConfig,
+        recordingsConfig,
       ],
     }),
     ScheduleModule.forRoot(),
@@ -33,6 +36,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
     AuthModule,
     RoomsModule,
     MeetingsModule,
+    RecordingsModule,
     ConferencesModule,
     DocumentsModule,
     MediaModule,

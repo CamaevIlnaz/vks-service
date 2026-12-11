@@ -52,6 +52,12 @@ enum DeviceType {
   UNKNOWN
 }
 
+enum RecordingStatus {
+  UPLOADING
+  READY
+  FAILED
+}
+
 model User {
   id              Int        @id @default(autoincrement())
   email           String     @unique
@@ -64,15 +70,18 @@ model User {
   createdAt       DateTime   @default(now())
   updatedAt       DateTime   @updatedAt
 
-  sessions               AuthSession[]
-  passwordResetTokens    PasswordResetToken[]
-  rooms                  Room[]
-  conferenceParticipants ConferenceParticipant[]
-  roomDocuments          RoomDocument[]
-  roomMemberships        RoomMember[]            @relation("RoomMembership")
-  roomMembersAdded       RoomMember[]            @relation("RoomMemberAddedBy")
-  organizedMeetings      Meeting[]               @relation("MeetingOrganizer")
-  meetingAttendances     MeetingAttendee[]
+  sessions                AuthSession[]
+  passwordResetTokens     PasswordResetToken[]
+  rooms                   Room[]
+  conferenceParticipants  ConferenceParticipant[]
+  roomDocuments           RoomDocument[]
+  roomMemberships         RoomMember[]            @relation("RoomMembership")
+  roomMembersAdded        RoomMember[]            @relation("RoomMemberAddedBy")
+  organizedMeetings       Meeting[]               @relation("MeetingOrganizer")
+  meetingAttendances      MeetingAttendee[]
+  roomRecordings          RoomRecording[]
+  receivedRecordingShares RecordingShare[]        @relation("RecordingShareRecipient")
+  grantedRecordingShares  RecordingShare[]        @relation("RecordingShareAuthor")
 }
 
 /// id сессии входит в refresh token, поэтому это UUID, а не последовательный Int.
@@ -123,11 +132,12 @@ model Room {
   expiresAt  DateTime?
   deletedAt  DateTime?
 
-  owner       User           @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  owner       User            @relation(fields: [ownerId], references: [id], onDelete: Restrict)
   conferences Conference[]
   documents   RoomDocument[]
   members     RoomMember[]
   meetings    Meeting[]
+  recordings  RoomRecording[]
 
   @@index([ownerId])
 }
@@ -301,4 +311,53 @@ model MeetingAttendee {
   @@unique([meetingId, userId])
   @@index([userId])
   @@map("meeting_attendees")
+}
+
+/// Запись видеоконференции комнаты.
+/// Файл хранится отдельно от PostgreSQL. Встреча и конференция с записью не связаны.
+model RoomRecording {
+  id          String          @id @default(uuid()) @db.Uuid
+  roomId      String          @db.Uuid
+  createdById Int
+  title       String
+  status      RecordingStatus @default(UPLOADING)
+  /// Ключ объекта в хранилище. Это не имя файла пользователя.
+  storageKey  String?
+  mimeType    String
+  /// Пусто, пока загрузка не завершилась успешно.
+  fileSize    Int?
+  /// Длительность в секундах. Пусто, пока загрузка не завершилась успешно.
+  duration    Int?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+  completedAt DateTime?
+  deletedAt   DateTime?
+
+  room      Room             @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  createdBy User             @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  shares    RecordingShare[]
+
+  @@index([roomId, deletedAt, createdAt])
+  @@index([createdById, deletedAt, createdAt])
+  @@index([status, createdAt])
+  @@map("room_recordings")
+}
+
+/// Персональный доступ к записи. Не даёт права войти в комнату.
+model RecordingShare {
+  id          String    @id @default(uuid()) @db.Uuid
+  recordingId String    @db.Uuid
+  userId      Int
+  sharedById  Int
+  createdAt   DateTime  @default(now())
+  expiresAt   DateTime?
+
+  recording RoomRecording @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+  user      User          @relation("RecordingShareRecipient", fields: [userId], references: [id], onDelete: Cascade)
+  sharedBy  User          @relation("RecordingShareAuthor", fields: [sharedById], references: [id], onDelete: Restrict)
+
+  @@unique([recordingId, userId])
+  @@index([userId, expiresAt])
+  @@index([sharedById])
+  @@map("recording_shares")
 }
