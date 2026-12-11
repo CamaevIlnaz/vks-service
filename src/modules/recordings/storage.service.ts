@@ -1,7 +1,7 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -28,6 +28,13 @@ export interface SavedRecordingFile {
   mimeType: RecordingMimeType;
 }
 
+export type EgressFileInspection =
+  | { kind: 'missing' }
+  | { kind: 'invalid'; reason: string }
+  | { kind: 'ready'; storageKey: string; fileSize: number | null };
+
+const FILE_SIZE_LIMIT = 2_147_483_647;
+
 /**
  * Файлы записей на диске сервера, вне каталогов `uploads` и `public`.
  * RecordingsService зависит только от этих методов: локальный диск можно
@@ -35,11 +42,16 @@ export interface SavedRecordingFile {
  */
 @Injectable()
 export class StorageService {
+  private readonly logger = new Logger(StorageService.name);
   private readonly root: string;
+  private readonly egressRoot: string;
+  private readonly roots: string[];
   private readonly maxBytes: number;
 
   constructor(configService: ConfigService) {
     this.root = configService.getOrThrow<string>('recordings.dir');
+    this.egressRoot = configService.getOrThrow<string>('recordings.egressDir');
+    this.roots = [...new Set([this.root, this.egressRoot])];
     this.maxBytes = configService.getOrThrow<number>('recordings.maxBytes');
   }
 
@@ -78,31 +90,70 @@ export class StorageService {
   }
 
   async stat(storageKey: string): Promise<{ fileSize: number }> {
-    const filePath = this.resolve(storageKey);
+    const filePath = await this.locate(storageKey);
+    const info = await lstat(filePath);
+
+    if (!info.isFile()) {
+      throw new NotFoundException('Файл записи не найден');
+    }
+
+    return { fileSize: info.size };
+  }
+
+  async open(
+    storageKey: string,
+    start: number,
+    end: number,
+  ): Promise<Readable> {
+    return createReadStream(await this.locate(storageKey), { start, end });
+  }
+
+  /**
+   * Проверяет MP4, который Egress должен был положить как `{id}.mp4`.
+   * Путь из webhook не используется: читается только файл в каталоге Egress.
+   */
+  async inspectEgressMp4(recordingId: string): Promise<EgressFileInspection> {
+    if (!UUID_PATTERN.test(recordingId)) {
+      return { kind: 'missing' };
+    }
+
+    const storageKey = `${recordingId}.mp4`;
+    const filePath = path.resolve(this.egressRoot, storageKey);
+
+    if (!this.inside(this.egressRoot, filePath)) {
+      return { kind: 'invalid', reason: 'Файл записи не найден' };
+    }
+
+    let info;
 
     try {
-      const info = await lstat(filePath);
-
-      if (!info.isFile()) {
-        throw new NotFoundException('Файл записи не найден');
-      }
-
-      return { fileSize: info.size };
+      info = await lstat(filePath);
     } catch (error) {
-      if (error instanceof NotFoundException) {
-        throw error;
-      }
-
       if (errorCode(error) === 'ENOENT') {
-        throw new NotFoundException('Файл записи не найден');
+        return { kind: 'missing' };
       }
 
       throw error;
     }
-  }
 
-  open(storageKey: string, start: number, end: number): Readable {
-    return createReadStream(this.resolve(storageKey), { start, end });
+    if (!info.isFile() || info.size < 8) {
+      return {
+        kind: 'invalid',
+        reason: 'Файл записи пуст или повреждён',
+      };
+    }
+
+    const header = await readHeader(filePath);
+
+    if (detectRecordingMime(header) !== 'video/mp4') {
+      return { kind: 'invalid', reason: 'Содержимое файла не является MP4' };
+    }
+
+    return {
+      kind: 'ready',
+      storageKey,
+      fileSize: info.size <= FILE_SIZE_LIMIT ? Number(info.size) : null,
+    };
   }
 
   /** Удаляет готовый файл и незавершённый кусок этой записи. Чужие ключи не принимает. */
@@ -111,11 +162,15 @@ export class StorageService {
       return;
     }
 
-    await Promise.all(
-      ['part', 'webm', 'mp4'].map((extension) =>
-        removeFile(path.join(this.root, `${recordingId}.${extension}`)),
-      ),
+    const names = ['part', 'webm', 'mp4'].map(
+      (extension) => `${recordingId}.${extension}`,
     );
+
+    for (const root of this.roots) {
+      for (const name of names) {
+        await this.removeOwned(root, name, recordingId);
+      }
+    }
   }
 
   /** Стирает `.part`, которые остались после падения процесса. */
@@ -154,19 +209,67 @@ export class StorageService {
     }
   }
 
-  private resolve(storageKey: string): string {
+  private async locate(storageKey: string): Promise<string> {
     if (!FILE_NAME.test(storageKey)) {
       throw new NotFoundException('Файл записи не найден');
     }
 
-    const filePath = path.resolve(this.root, storageKey);
-    const relative = path.relative(this.root, filePath);
+    for (const root of this.roots) {
+      const filePath = path.resolve(root, storageKey);
 
-    if (relative.startsWith('..') || path.isAbsolute(relative)) {
-      throw new NotFoundException('Файл записи не найден');
+      if (!this.inside(root, filePath)) {
+        continue;
+      }
+
+      try {
+        const info = await lstat(filePath);
+
+        if (info.isFile()) {
+          return filePath;
+        }
+      } catch (error) {
+        if (errorCode(error) !== 'ENOENT') {
+          throw error;
+        }
+      }
     }
 
-    return filePath;
+    throw new NotFoundException('Файл записи не найден');
+  }
+
+  private inside(root: string, filePath: string): boolean {
+    const relative = path.relative(root, filePath);
+
+    return (
+      relative !== '' &&
+      !relative.startsWith('..') &&
+      !path.isAbsolute(relative)
+    );
+  }
+
+  private async removeOwned(
+    root: string,
+    name: string,
+    recordingId: string,
+  ): Promise<void> {
+    const filePath = path.resolve(root, name);
+
+    if (!this.inside(root, filePath)) {
+      return;
+    }
+
+    try {
+      await removeFile(filePath);
+    } catch (error) {
+      if (errorCode(error) === 'EACCES') {
+        this.logger.warn(
+          `Нет прав удалить файл записи ${recordingId}: каталог доступен только для чтения`,
+        );
+        return;
+      }
+
+      throw error;
+    }
   }
 
   private assertId(recordingId: string): void {
@@ -305,6 +408,24 @@ async function removeFile(filePath: string): Promise<void> {
   }
 
   throw lastError;
+}
+
+async function readHeader(filePath: string): Promise<Buffer> {
+  const handle = await open(filePath, 'r');
+
+  try {
+    const header = Buffer.alloc(RECORDING_HEADER_BYTES);
+    const { bytesRead } = await handle.read(
+      header,
+      0,
+      RECORDING_HEADER_BYTES,
+      0,
+    );
+
+    return header.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
 }
 
 function errorCode(error: unknown): string | undefined {

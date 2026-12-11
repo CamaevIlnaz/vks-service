@@ -2,6 +2,8 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  forwardRef,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
@@ -12,6 +14,7 @@ import { Readable } from 'node:stream';
 import {
   ConferenceStatus,
   Prisma,
+  RecordingSource,
   RecordingStatus,
   UserStatus,
 } from '../../generated/prisma/client.js';
@@ -51,6 +54,7 @@ import {
   type RecordingMimeType,
   type RecordingScope,
 } from './recording.constants.js';
+import { EgressRecordingsService } from './egress-recordings.service.js';
 import { StorageService, type SavedRecordingFile } from './storage.service.js';
 
 const recordingUserSelect = {
@@ -89,6 +93,8 @@ export class RecordingsService {
     private readonly prisma: PrismaService,
     private readonly roomAccess: RoomAccessService,
     private readonly storage: StorageService,
+    @Inject(forwardRef(() => EgressRecordingsService))
+    private readonly egress: EgressRecordingsService,
     configService: ConfigService,
   ) {
     this.maxBytes = configService.getOrThrow<number>('recordings.maxBytes');
@@ -136,6 +142,18 @@ export class RecordingsService {
   }
 
   async create(userId: number, dto: CreateRecordingDto): Promise<RecordingDto> {
+    if (dto.source === 'LIVEKIT_EGRESS') {
+      return this.egress.start(userId, dto);
+    }
+
+    const mimeType = dto.mimeType;
+
+    if (!mimeType) {
+      throw new BadRequestException(
+        'mimeType должен быть video/webm или video/mp4',
+      );
+    }
+
     const recording = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT 1 FROM "Room" WHERE "id" = ${dto.roomId}::uuid FOR UPDATE`;
       const room = await tx.room.findUnique({
@@ -162,14 +180,19 @@ export class RecordingsService {
           roomId: room.id,
           createdById: userId,
           title: dto.title,
-          mimeType: dto.mimeType,
+          mimeType,
           status: RecordingStatus.UPLOADING,
+          source: RecordingSource.CLIENT,
         },
         include: this.includeFor(userId, new Date()),
       });
     });
 
     return RecordingDto.fromEntity(recording, userId);
+  }
+
+  stop(userId: number, id: string): Promise<RecordingDto> {
+    return this.egress.stop(userId, id);
   }
 
   async update(
@@ -234,6 +257,8 @@ export class RecordingsService {
         data: { deletedAt: new Date() },
       });
     });
+
+    await this.egress.onDeleted(id);
 
     try {
       await this.storage.remove(id);
@@ -305,11 +330,7 @@ export class RecordingsService {
     const recording = await this.requireVisible(userId, id);
 
     if (recording.status !== RecordingStatus.READY || !recording.storageKey) {
-      throw new ConflictException(
-        recording.status === RecordingStatus.UPLOADING
-          ? 'Запись ещё загружается'
-          : 'Файл записи недоступен',
-      );
+      throw new ConflictException(notReadyMessage(recording.status));
     }
 
     if (!isRecordingMime(recording.mimeType)) {
@@ -350,7 +371,7 @@ export class RecordingsService {
     return {
       kind: 'stream',
       statusCode: range.kind === 'partial' ? 206 : 200,
-      stream: this.storage.open(recording.storageKey, start, end),
+      stream: await this.storage.open(recording.storageKey, start, end),
       headers,
     };
   }
@@ -961,6 +982,23 @@ function decodeCursor(cursor: string): { createdAt: Date; id: string } {
 
     throw new BadRequestException('Некорректный cursor');
   }
+}
+
+function notReadyMessage(status: RecordingStatus): string {
+  if (status === RecordingStatus.UPLOADING) {
+    return 'Запись ещё загружается';
+  }
+
+  if (
+    status === RecordingStatus.STARTING ||
+    status === RecordingStatus.RECORDING ||
+    status === RecordingStatus.STOPPING ||
+    status === RecordingStatus.PROCESSING
+  ) {
+    return 'Запись ещё не готова';
+  }
+
+  return 'Файл записи недоступен';
 }
 
 function errorText(error: unknown): string {

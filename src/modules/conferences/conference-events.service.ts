@@ -1,6 +1,11 @@
 import { forwardRef, Inject, Injectable, Logger } from '@nestjs/common';
 import type { Namespace, Socket } from 'socket.io';
 import { MediaService } from '../media/media.service.js';
+import { EgressRecordingsService } from '../recordings/egress-recordings.service.js';
+import type {
+  RecordingSignal,
+  RecordingSocketEvent,
+} from '../recordings/recording-signal.js';
 import { CollaborationService } from '../documents/collaboration/collaboration.service.js';
 import {
   Conference,
@@ -52,6 +57,8 @@ export class ConferenceEventsService {
     private readonly media: MediaService,
     @Inject(forwardRef(() => CollaborationService))
     private readonly collaboration: CollaborationService,
+    @Inject(forwardRef(() => EgressRecordingsService))
+    private readonly recordings: EgressRecordingsService,
   ) {}
 
   bindServer(server: Namespace): void {
@@ -175,6 +182,16 @@ export class ConferenceEventsService {
   async conferenceEnded(conferenceId: string, endedAt: Date): Promise<void> {
     const room = conferenceRoom(conferenceId);
 
+    try {
+      await this.recordings.stopForConference(conferenceId);
+    } catch (error) {
+      this.logger.error(
+        `Не удалось остановить записи конференции ${conferenceId}: ${
+          error instanceof Error ? error.message : 'неизвестная ошибка'
+        }`,
+      );
+    }
+
     await this.media.onConferenceEnded(conferenceId);
     this.presence.removeConference(conferenceId);
     this.server?.to(room).emit(CONFERENCE_EVENTS.ended, {
@@ -183,6 +200,32 @@ export class ConferenceEventsService {
       endedAt,
     });
     this.server?.in(room).socketsLeave(room);
+  }
+
+  recording(
+    conferenceId: string,
+    event: RecordingSocketEvent,
+    payload: RecordingSignal,
+  ): void {
+    this.server?.to(conferenceRoom(conferenceId)).emit(event, payload);
+  }
+
+  /** Участник, который подключился во время записи, сразу получает её индикатор. */
+  async publishCurrentRecording(
+    conferenceId: string,
+    socket: Socket,
+  ): Promise<void> {
+    try {
+      await this.recordings.publishCurrent(conferenceId, (event, payload) => {
+        socket.emit(event, payload);
+      });
+    } catch (error) {
+      this.logger.error(
+        `Не удалось отправить состояние записи конференции ${conferenceId}: ${
+          error instanceof Error ? error.message : 'неизвестная ошибка'
+        }`,
+      );
+    }
   }
 
   /** isMine у каждого получателя свой, поэтому автору сообщение уходит отдельно. */

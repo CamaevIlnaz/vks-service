@@ -27,6 +27,8 @@ import {
   livekitErrorMessage,
   participantStateName,
 } from './livekit.service.js';
+import { EgressRecordingsService } from '../recordings/egress-recordings.service.js';
+import { toEgressState } from './livekit-egress.service.js';
 import { MediaPresenceService } from './media-presence.service.js';
 
 const sessionInclude = {
@@ -55,6 +57,8 @@ export class MediaService {
     private readonly mediaPresence: MediaPresenceService,
     private readonly livekit: LivekitService,
     private readonly roomAccess: RoomAccessService,
+    @Inject(forwardRef(() => EgressRecordingsService))
+    private readonly egressRecordings: EgressRecordingsService,
   ) {}
 
   async createToken(
@@ -293,6 +297,15 @@ export class MediaService {
         break;
       case 'room_finished':
         this.onRoomFinished(event);
+        break;
+      case 'egress_started':
+      case 'egress_updated':
+      case 'egress_ended':
+        if (event.egressInfo) {
+          await this.egressRecordings.handleState(
+            toEgressState(event.egressInfo),
+          );
+        }
         break;
       default:
         break;

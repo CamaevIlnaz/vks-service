@@ -4,12 +4,15 @@ import {
   NestFastifyApplication,
 } from '@nestjs/platform-fastify';
 import { Test } from '@nestjs/testing';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { AccessToken } from 'livekit-server-sdk';
+import { io, type Socket } from 'socket.io-client';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AppModule } from '../src/app.module.js';
 import { setupApp } from '../src/app.setup.js';
 import {
@@ -18,6 +21,12 @@ import {
   RoomType,
   UserStatus,
 } from '../src/generated/prisma/client.js';
+import { LivekitService } from '../src/modules/media/livekit.service.js';
+import {
+  LiveKitEgressService,
+  type LiveKitEgressState,
+} from '../src/modules/media/livekit-egress.service.js';
+import { EgressRecordingsService } from '../src/modules/recordings/egress-recordings.service.js';
 import { RecordingsService } from '../src/modules/recordings/recordings.service.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 
@@ -27,11 +36,20 @@ const PASSWORD = 'correct-horse-battery';
 let app: NestFastifyApplication;
 let prisma: PrismaService;
 let recordings: RecordingsService;
+let egressRecordings: EgressRecordingsService;
+let egressApi: LiveKitEgressService;
 let prefix: string;
 let recordingsDir: string;
+let baseUrl = '';
 let previousDir: string | undefined;
+let previousEgressDir: string | undefined;
 let previousMax: string | undefined;
 let ipCounter = 0;
+let webhookDuringStart = false;
+const sockets: Socket[] = [];
+const mediaRooms = new Set<string>();
+const egresses = new Map<string, LiveKitEgressState>();
+const EVENT_TIMEOUT_MS = 3_000;
 
 interface TestUser {
   id: number;
@@ -44,6 +62,7 @@ interface RecordingBody {
   id: string;
   title: string;
   status: string;
+  source: string;
   mimeType: string;
   fileSize: number | null;
   duration: number | null;
@@ -170,6 +189,109 @@ async function createRecording(
   return response.json() as RecordingBody;
 }
 
+function tokenOf(user: TestUser): string {
+  return user.auth.authorization.replace(/^Bearer\s+/i, '');
+}
+
+function connect(user: TestUser): Promise<Socket> {
+  const socket = io(`${baseUrl}/conferences`, {
+    auth: { token: tokenOf(user) },
+    transports: ['websocket'],
+    reconnection: false,
+    forceNew: true,
+  });
+  sockets.push(socket);
+
+  return new Promise((resolve, reject) => {
+    socket.once('connect', () => resolve(socket));
+    socket.once('connect_error', reject);
+  });
+}
+
+function waitFor<T>(socket: Socket, event: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`Не дождались события ${event}`)),
+      EVENT_TIMEOUT_MS,
+    );
+    socket.once(event, (payload: T) => {
+      clearTimeout(timer);
+      resolve(payload);
+    });
+  });
+}
+
+async function joinConference(socket: Socket, slug: string) {
+  const ack = (await socket
+    .timeout(EVENT_TIMEOUT_MS)
+    .emitWithAck('conference:join', {
+      slug,
+    })) as { conferenceId?: string; error?: unknown };
+
+  expect(ack.error, JSON.stringify(ack)).toBeUndefined();
+
+  return ack.conferenceId as string;
+}
+
+async function signWebhook(body: string): Promise<string> {
+  const token = new AccessToken(
+    process.env.LIVEKIT_API_KEY,
+    process.env.LIVEKIT_API_SECRET,
+    { ttl: 60 },
+  );
+  token.sha256 = createHash('sha256').update(body).digest('base64');
+
+  return token.toJwt();
+}
+
+function egressEvent(
+  event: string,
+  state: LiveKitEgressState,
+  id: string,
+  durationSeconds = 95,
+): string {
+  const status = {
+    starting: 'EGRESS_STARTING',
+    active: 'EGRESS_ACTIVE',
+    ending: 'EGRESS_ENDING',
+    complete: 'EGRESS_COMPLETE',
+    failed: 'EGRESS_FAILED',
+    aborted: 'EGRESS_ABORTED',
+    limit: 'EGRESS_LIMIT_REACHED',
+  }[state.status];
+
+  return JSON.stringify({
+    event,
+    id,
+    createdAt: '1700000000',
+    egressInfo: {
+      egressId: state.egressId,
+      roomName: state.roomName,
+      status,
+      fileResults: [
+        {
+          filename: `/recordings/${state.recordingId}.mp4`,
+          duration: String(durationSeconds * 1_000_000_000),
+          size: '32',
+        },
+      ],
+    },
+  });
+}
+
+function postWebhook(body: string, authorization?: string) {
+  return app.inject({
+    method: 'POST',
+    url: `/${prefix}/media/livekit/webhook`,
+    remoteAddress: nextIp(),
+    headers: {
+      'content-type': 'application/webhook+json',
+      ...(authorization ? { authorization } : {}),
+    },
+    payload: body,
+  });
+}
+
 function upload(
   user: TestUser,
   id: string,
@@ -185,9 +307,11 @@ function upload(
 
 beforeAll(async () => {
   previousDir = process.env.RECORDINGS_DIR;
+  previousEgressDir = process.env.LIVEKIT_EGRESS_DIR;
   previousMax = process.env.RECORDING_MAX_BYTES;
   recordingsDir = path.join(os.tmpdir(), `vks-recordings-${randomUUID()}`);
   process.env.RECORDINGS_DIR = recordingsDir;
+  process.env.LIVEKIT_EGRESS_DIR = recordingsDir;
   process.env.RECORDING_MAX_BYTES = '2048';
 
   const moduleRef = await Test.createTestingModule({
@@ -201,15 +325,94 @@ beforeAll(async () => {
   await setupApp(app);
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
+  await app.listen(0, '127.0.0.1');
+  baseUrl = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}`;
 
   prisma = app.get(PrismaService);
   recordings = app.get(RecordingsService);
+  egressRecordings = app.get(EgressRecordingsService);
+  egressApi = app.get(LiveKitEgressService);
   prefix = process.env.API_PREFIX!.replace(/^\/+|\/+$/g, '');
+  const livekit = app.get(LivekitService);
+  vi.spyOn(livekit, 'deleteRoom').mockResolvedValue(undefined);
+  vi.spyOn(livekit, 'removeParticipant').mockResolvedValue(undefined);
+  vi.spyOn(livekit, 'listParticipants').mockResolvedValue([]);
+  vi.spyOn(livekit, 'listRooms').mockResolvedValue([]);
+  vi.spyOn(livekit, 'getRoom').mockResolvedValue(null);
+  vi.spyOn(egressApi, 'roomExists').mockImplementation(async (roomName) =>
+    mediaRooms.has(roomName),
+  );
+  vi.spyOn(egressApi, 'startRoomComposite').mockImplementation(
+    async (roomName, recordingId) => {
+      const state: LiveKitEgressState = {
+        egressId: `EG_${recordingId.replaceAll('-', '').slice(0, 16)}`,
+        roomName,
+        recordingId,
+        status: 'active',
+        error: null,
+        startedAt: new Date('2026-12-11T12:00:00.000Z'),
+        endedAt: null,
+        durationSeconds: null,
+      };
+      egresses.set(state.egressId, state);
+
+      if (webhookDuringStart) {
+        const body = egressEvent(
+          'egress_started',
+          state,
+          `early-${recordingId}`,
+        );
+        const response = await postWebhook(body, await signWebhook(body));
+        expect(response.statusCode, response.body).toBe(200);
+      }
+
+      return state;
+    },
+  );
+  vi.spyOn(egressApi, 'stop').mockImplementation(async (egressId) => {
+    const current = egresses.get(egressId);
+
+    if (!current) {
+      throw new Error(`unknown egress ${egressId}`);
+    }
+
+    const next: LiveKitEgressState = {
+      ...current,
+      status: 'ending',
+      endedAt: new Date('2026-12-11T12:05:00.000Z'),
+    };
+    egresses.set(egressId, next);
+
+    return next;
+  });
+  vi.spyOn(egressApi, 'list').mockImplementation(async () => [
+    ...egresses.values(),
+  ]);
 });
 
 afterAll(async () => {
   try {
     if (prisma) {
+      for (const socket of sockets.splice(0)) {
+        socket.disconnect();
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      const owned = { owner: { email: { endsWith: `@${EMAIL_DOMAIN}` } } };
+      await prisma.conferenceParticipantSession.deleteMany({
+        where: { participant: { conference: { room: owned } } },
+      });
+      await prisma.conferenceMessage.deleteMany({
+        where: { conference: { room: owned } },
+      });
+      await prisma.conferenceParticipant.deleteMany({
+        where: { conference: { room: owned } },
+      });
+      await prisma.conferenceDocument.deleteMany({
+        where: { conference: { room: owned } },
+      });
+      await prisma.conference.deleteMany({ where: { room: owned } });
       await prisma.roomRecording.deleteMany({
         where: {
           OR: [
@@ -232,6 +435,12 @@ afterAll(async () => {
       delete process.env.RECORDINGS_DIR;
     } else {
       process.env.RECORDINGS_DIR = previousDir;
+    }
+
+    if (previousEgressDir === undefined) {
+      delete process.env.LIVEKIT_EGRESS_DIR;
+    } else {
+      process.env.LIVEKIT_EGRESS_DIR = previousEgressDir;
     }
 
     if (previousMax === undefined) {
@@ -278,6 +487,7 @@ describe('записи комнат', () => {
     expect(created).toMatchObject({
       title: 'Планёрка',
       status: 'UPLOADING',
+      source: 'CLIENT',
       mimeType: 'video/webm',
       fileSize: null,
       duration: null,
@@ -1035,5 +1245,312 @@ describe('записи комнат', () => {
       await prisma.roomRecording.findUnique({ where: { id: ready.id } }),
     ).toMatchObject({ storageKey: null });
     expect(await readdir(recordingsDir)).not.toContain(`${ready.id}.webm`);
+  });
+});
+
+describe('серверная запись LiveKit Egress', () => {
+  async function openCall(owner: TestUser) {
+    const room = await createRoom(owner);
+    const socket = await connect(owner);
+    const conferenceId = await joinConference(socket, room.slug);
+    mediaRooms.add(conferenceId);
+
+    return { room, socket, conferenceId };
+  }
+
+  function serverPayload(roomId: string, title = 'Серверная запись') {
+    return { roomId, title, source: 'LIVEKIT_EGRESS' };
+  }
+
+  it('не запускает запись без активной конференции и без медиакомнаты', async () => {
+    const owner = await createUser('Организатор');
+    const room = await createRoom(owner);
+    const missing = await api('POST', '/recordings', {
+      headers: owner.auth,
+      payload: serverPayload(room.id),
+    });
+
+    expect(missing.statusCode, missing.body).toBe(409);
+    expect(messageOf(missing)).toContain('активной конференции');
+
+    const call = await openCall(owner);
+    mediaRooms.delete(call.conferenceId);
+    const offline = await api('POST', '/recordings', {
+      headers: owner.auth,
+      payload: serverPayload(call.room.id, 'Без медиа'),
+    });
+
+    expect(offline.statusCode, offline.body).toBe(409);
+    expect(messageOf(offline)).toContain('Медиакомната');
+    expect(
+      await prisma.roomRecording.findFirst({
+        where: { roomId: call.room.id, title: 'Без медиа' },
+      }),
+    ).toMatchObject({
+      status: RecordingStatus.FAILED,
+      source: 'LIVEKIT_EGRESS',
+    });
+  });
+
+  it('запускает одну запись конференции и отклоняет вторую', async () => {
+    const owner = await createUser('Организатор');
+    const call = await openCall(owner);
+    const indicator = waitFor<{
+      recordingId: string;
+      conferenceId: string;
+      roomId: string;
+      status: string;
+    }>(call.socket, 'recording:started');
+    const created = await api('POST', '/recordings', {
+      headers: owner.auth,
+      payload: serverPayload(call.room.id),
+    });
+
+    expect(created.statusCode, created.body).toBe(201);
+    const body = created.json() as RecordingBody;
+    expect(body).toMatchObject({
+      source: 'LIVEKIT_EGRESS',
+      status: 'RECORDING',
+      mimeType: 'video/mp4',
+      canEdit: true,
+      canDownload: false,
+      canShare: true,
+    });
+    expect(await indicator).toMatchObject({
+      recordingId: body.id,
+      conferenceId: call.conferenceId,
+      roomId: call.room.id,
+      status: 'RECORDING',
+    });
+
+    const row = await prisma.roomRecording.findUniqueOrThrow({
+      where: { id: body.id },
+    });
+    expect(row.livekitRoomName).toBe(call.conferenceId);
+    expect(row.livekitRoomName).not.toBe(call.room.id);
+    expect(row.egressId).toBeTruthy();
+
+    const participant = await createUser('Участник');
+    const joinedLater = await connect(participant);
+    const current = waitFor<{ recordingId: string; status: string }>(
+      joinedLater,
+      'recording:started',
+    );
+    await joinConference(joinedLater, call.room.slug);
+    expect(await current).toMatchObject({
+      recordingId: body.id,
+      status: 'RECORDING',
+    });
+
+    const duplicate = await api('POST', '/recordings', {
+      headers: owner.auth,
+      payload: serverPayload(call.room.id, 'Вторая'),
+    });
+    expect(duplicate.statusCode, duplicate.body).toBe(409);
+    expect(messageOf(duplicate)).toContain('уже идёт');
+
+    const race = await openCall(owner);
+    const [first, second] = await Promise.all([
+      api('POST', '/recordings', {
+        headers: owner.auth,
+        payload: serverPayload(race.room.id, 'Гонка 1'),
+      }),
+      api('POST', '/recordings', {
+        headers: owner.auth,
+        payload: serverPayload(race.room.id, 'Гонка 2'),
+      }),
+    ]);
+    expect([first.statusCode, second.statusCode].sort()).toEqual([201, 409]);
+  });
+
+  it('принимает webhook раньше сохранения egressId, затем отдаёт MP4 и доступ', async () => {
+    webhookDuringStart = true;
+    const owner = await createUser('Автор');
+    const guest = await createUser('Зритель');
+
+    try {
+      const call = await openCall(owner);
+      const created = await api('POST', '/recordings', {
+        headers: owner.auth,
+        payload: serverPayload(call.room.id, 'Планёрка'),
+      });
+
+      expect(created.statusCode, created.body).toBe(201);
+      const body = created.json() as RecordingBody;
+      const row = await prisma.roomRecording.findUniqueOrThrow({
+        where: { id: body.id },
+      });
+      expect(row.egressId).toMatch(/^EG_/);
+
+      const file = mp4();
+      await mkdir(recordingsDir, { recursive: true });
+      await writeFile(path.join(recordingsDir, `${body.id}.mp4`), file);
+      const readyEvent = waitFor(call.socket, 'recording:ready');
+      const complete: LiveKitEgressState = {
+        egressId: row.egressId!,
+        roomName: call.conferenceId,
+        recordingId: body.id,
+        status: 'complete',
+        error: null,
+        startedAt: row.startedAt,
+        endedAt: new Date('2026-12-11T12:05:00.000Z'),
+        durationSeconds: 95,
+      };
+      const payload = egressEvent('egress_ended', complete, `ended-${body.id}`);
+      const webhook = await postWebhook(payload, await signWebhook(payload));
+      expect(webhook.statusCode, webhook.body).toBe(200);
+      await readyEvent;
+
+      const again = await postWebhook(
+        egressEvent('egress_ended', complete, `ended-again-${body.id}`),
+        await signWebhook(
+          egressEvent('egress_ended', complete, `ended-again-${body.id}`),
+        ),
+      );
+      expect(again.statusCode).toBe(200);
+
+      const unsigned = await postWebhook(
+        egressEvent('egress_ended', complete, `bad-${body.id}`),
+      );
+      expect(unsigned.statusCode).toBe(401);
+
+      const ready = await api('GET', `/recordings/${body.id}`, {
+        headers: owner.auth,
+      });
+      expect(ready.json()).toMatchObject({
+        status: 'READY',
+        source: 'LIVEKIT_EGRESS',
+        mimeType: 'video/mp4',
+        fileSize: file.length,
+        duration: 95,
+        canDownload: true,
+      });
+
+      const play = await api('GET', `/recordings/${body.id}/play`, {
+        headers: owner.auth,
+      });
+      expect(play.statusCode, play.body).toBe(200);
+      expect(play.headers['accept-ranges']).toBe('bytes');
+      expect(Buffer.from(play.rawPayload)).toEqual(file);
+
+      const shared = await api('POST', `/recordings/${body.id}/shares`, {
+        headers: owner.auth,
+        payload: { userId: guest.id },
+      });
+      expect(shared.statusCode, shared.body).toBe(201);
+      expect(
+        await prisma.roomMember.count({ where: { roomId: call.room.id } }),
+      ).toBe(0);
+      const download = await api('GET', `/recordings/${body.id}/download`, {
+        headers: guest.auth,
+      });
+      expect(download.statusCode).toBe(200);
+      expect(Buffer.from(download.rawPayload)).toEqual(file);
+      expect(
+        (
+          await api('GET', `/recordings?roomId=${call.room.id}`, {
+            headers: guest.auth,
+          })
+        ).json().items,
+      ).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: body.id, source: 'LIVEKIT_EGRESS' }),
+        ]),
+      );
+    } finally {
+      webhookDuringStart = false;
+    }
+  });
+
+  it('останавливает Egress повторно и при завершении конференции', async () => {
+    const owner = await createUser('Организатор');
+    const call = await openCall(owner);
+    const created = await api('POST', '/recordings', {
+      headers: owner.auth,
+      payload: serverPayload(call.room.id),
+    });
+    const body = created.json() as RecordingBody;
+    const stopped = waitFor(call.socket, 'recording:stopped');
+    const first = await api('POST', `/recordings/${body.id}/stop`, {
+      headers: owner.auth,
+    });
+    const second = await api('POST', `/recordings/${body.id}/stop`, {
+      headers: owner.auth,
+    });
+
+    expect(first.statusCode, first.body).toBe(200);
+    expect(second.statusCode, second.body).toBe(200);
+    expect(['STOPPING', 'PROCESSING']).toContain(first.json().status);
+    await stopped;
+    expect(vi.mocked(egressApi.stop).mock.calls.length).toBeGreaterThan(0);
+
+    const another = await openCall(owner);
+    const next = await api('POST', '/recordings', {
+      headers: owner.auth,
+      payload: serverPayload(another.room.id, 'До конца'),
+    });
+    expect(next.statusCode, next.body).toBe(201);
+    const end = await api('POST', `/conferences/${another.conferenceId}/end`, {
+      headers: owner.auth,
+    });
+    expect(end.statusCode, end.body).toBe(200);
+    expect(
+      await prisma.roomRecording.findUniqueOrThrow({
+        where: { id: next.json().id },
+      }),
+    ).toMatchObject({
+      status: expect.stringMatching(/STOPPING|PROCESSING/),
+    });
+  });
+
+  it('восстанавливает статус после перезапуска и закрывает потерянную запись', async () => {
+    const owner = await createUser('Организатор');
+    const call = await openCall(owner);
+    const created = await api('POST', '/recordings', {
+      headers: owner.auth,
+      payload: serverPayload(call.room.id, 'После рестарта'),
+    });
+    const body = created.json() as RecordingBody;
+    const row = await prisma.roomRecording.findUniqueOrThrow({
+      where: { id: body.id },
+    });
+    const state = egresses.get(row.egressId!);
+    egresses.set(row.egressId!, {
+      ...state!,
+      status: 'complete',
+      durationSeconds: 40,
+      endedAt: new Date('2026-12-11T12:10:00.000Z'),
+    });
+    await mkdir(recordingsDir, { recursive: true });
+    await writeFile(path.join(recordingsDir, `${body.id}.mp4`), mp4());
+    await egressRecordings.reconcile();
+
+    expect(
+      await prisma.roomRecording.findUnique({ where: { id: body.id } }),
+    ).toMatchObject({ status: RecordingStatus.READY, duration: 40 });
+
+    const lostCall = await openCall(owner);
+    const lost = await api('POST', '/recordings', {
+      headers: owner.auth,
+      payload: serverPayload(lostCall.room.id, 'Потеряна'),
+    });
+    const lostBody = lost.json() as RecordingBody;
+    const lostRow = await prisma.roomRecording.findUniqueOrThrow({
+      where: { id: lostBody.id },
+    });
+    egresses.delete(lostRow.egressId!);
+    await prisma.$executeRaw`
+      UPDATE "room_recordings"
+      SET "updatedAt" = '2020-01-01T00:00:00Z'
+      WHERE "id" = ${lostBody.id}::uuid
+    `;
+    await egressRecordings.reconcile();
+
+    expect(
+      await prisma.roomRecording.findUnique({ where: { id: lostBody.id } }),
+    ).toMatchObject({
+      status: RecordingStatus.FAILED,
+      errorMessage: 'Запись не найдена в LiveKit Egress',
+    });
   });
 });

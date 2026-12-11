@@ -34,6 +34,7 @@ import {
   ApiPayloadTooLargeResponse,
   ApiProduces,
   ApiResponse,
+  ApiServiceUnavailableResponse,
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
@@ -86,11 +87,13 @@ export class RecordingsController {
 
   @Post()
   @ApiOperation({
-    summary: 'Создать запись для последующей загрузки',
+    summary: 'Создать запись или запустить серверную запись',
     description:
       'Создатель берётся из access token. Запись может создать авторизованный пользователь, которому сейчас можно войти в комнату: ' +
       'в открытую — любой, в закрытую — владелец и участники. Гость создать запись не может. ' +
-      'Статус после создания — UPLOADING, файл ещё не сохранён.',
+      'Без source или с source=CLIENT статус будет UPLOADING: файл потом загружается через PUT. ' +
+      'source=LIVEKIT_EGRESS запускает Room Composite Egress активной конференции этой комнаты. ' +
+      'Медиакомната называется id конференции. Повторный запуск, пока запись не завершена, отвечает 409.',
   })
   @ApiCreatedResponse({ type: RecordingDto })
   @ApiBadRequestResponse({
@@ -102,6 +105,13 @@ export class RecordingsController {
   })
   @ApiGoneResponse({
     description: 'Комната завершена или срок действия временной комнаты истёк',
+  })
+  @ApiConflictResponse({
+    description:
+      'В комнате нет активной конференции, медиакомната не найдена или запись уже идёт',
+  })
+  @ApiServiceUnavailableResponse({
+    description: 'LiveKit или Egress временно недоступны',
   })
   @ApiUnauthorizedResponse({ description: UNAUTHORIZED })
   create(
@@ -174,6 +184,33 @@ export class RecordingsController {
     @Param('id', new ParseUUIDPipe()) id: string,
   ): Promise<void> {
     return this.recordingsService.remove(user.id, id);
+  }
+
+  @Post(':id/stop')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Остановить серверную запись',
+    description:
+      'Только создатель записи или владелец комнаты. Вызывает stopEgress и переводит запись в завершение. ' +
+      'MP4 ещё может дописываться: READY ставится после проверки файла, обычно по webhook. ' +
+      'Повторный вызов безопасен. Клиентскую загрузку этим методом остановить нельзя.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid', description: 'id записи' })
+  @ApiOkResponse({ type: RecordingDto })
+  @ApiForbiddenResponse({
+    description:
+      'Остановить запись может только создатель или владелец комнаты',
+  })
+  @ApiConflictResponse({
+    description: 'Это клиентская запись, её останавливают завершением загрузки',
+  })
+  @ApiNotFoundResponse({ description: NOT_FOUND })
+  @ApiUnauthorizedResponse({ description: UNAUTHORIZED })
+  stop(
+    @CurrentUser() user: AuthUser,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ): Promise<RecordingDto> {
+    return this.recordingsService.stop(user.id, id);
   }
 
   @Put(':id/file')

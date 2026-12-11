@@ -56,6 +56,15 @@ enum RecordingStatus {
   UPLOADING
   READY
   FAILED
+  STARTING
+  RECORDING
+  STOPPING
+  PROCESSING
+}
+
+enum RecordingSource {
+  CLIENT
+  LIVEKIT_EGRESS
 }
 
 model User {
@@ -314,32 +323,43 @@ model MeetingAttendee {
 }
 
 /// Запись видеоконференции комнаты.
-/// Файл хранится отдельно от PostgreSQL. Встреча и конференция с записью не связаны.
+/// Файл хранится отдельно от PostgreSQL. Встреча и конференция с записью не связаны:
+/// livekitRoomName — имя медиакомнаты, а не внешний ключ.
 model RoomRecording {
-  id          String          @id @default(uuid()) @db.Uuid
-  roomId      String          @db.Uuid
-  createdById Int
-  title       String
-  status      RecordingStatus @default(UPLOADING)
-  /// Ключ объекта в хранилище. Это не имя файла пользователя.
-  storageKey  String?
-  mimeType    String
-  /// Пусто, пока загрузка не завершилась успешно.
-  fileSize    Int?
-  /// Длительность в секундах. Пусто, пока загрузка не завершилась успешно.
-  duration    Int?
-  createdAt   DateTime        @default(now())
-  updatedAt   DateTime        @updatedAt
-  completedAt DateTime?
-  deletedAt   DateTime?
+  id              String          @id @default(uuid()) @db.Uuid
+  roomId          String          @db.Uuid
+  createdById     Int
+  title           String
+  status          RecordingStatus @default(UPLOADING)
+  source          RecordingSource @default(CLIENT)
+  /// Ключ объекта в хранилище. Это не имя файла пользователя и не путь с клиента.
+  storageKey      String?
+  mimeType        String
+  /// Пусто, пока запись не готова.
+  fileSize        Int?
+  /// Длительность в секундах. Пусто, пока запись не готова.
+  duration        Int?
+  /// Идентификатор LiveKit Egress. Пусто у клиентской загрузки.
+  egressId        String?         @unique
+  /// Имя медиакомнаты LiveKit. Для серверной записи это conference.id.
+  livekitRoomName String?
+  startedAt       DateTime?
+  endedAt         DateTime?
+  errorMessage    String?         @db.VarChar(500)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  completedAt     DateTime?
+  deletedAt       DateTime?
 
   room      Room             @relation(fields: [roomId], references: [id], onDelete: Restrict)
   createdBy User             @relation(fields: [createdById], references: [id], onDelete: Restrict)
   shares    RecordingShare[]
 
+  @@unique([roomId], map: "room_recordings_one_live_egress_idx", where: raw("((\"deletedAt\" IS NULL) AND (source = 'LIVEKIT_EGRESS'::\"RecordingSource\") AND (status = ANY (ARRAY['STARTING'::\"RecordingStatus\", 'RECORDING'::\"RecordingStatus\", 'STOPPING'::\"RecordingStatus\", 'PROCESSING'::\"RecordingStatus\"])))"))
   @@index([roomId, deletedAt, createdAt])
   @@index([createdById, deletedAt, createdAt])
   @@index([status, createdAt])
+  @@index([livekitRoomName, status])
   @@map("room_recordings")
 }
 

@@ -1,5 +1,8 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { RecordingStatus } from '../../../generated/prisma/client.js';
+import {
+  RecordingSource,
+  RecordingStatus,
+} from '../../../generated/prisma/client.js';
 
 export class RecordingRoomDto {
   @ApiProperty({ format: 'uuid' })
@@ -29,9 +32,13 @@ export class RecordingUserDto {
 
 export interface RecordingView {
   id: string;
+  roomId: string;
   createdById: number;
   title: string;
   status: RecordingStatus;
+  source: RecordingSource;
+  livekitRoomName: string | null;
+  startedAt: Date | null;
   storageKey: string | null;
   mimeType: string;
   fileSize: number | null;
@@ -60,6 +67,14 @@ export class RecordingDto {
 
   @ApiProperty({ enum: RecordingStatus, enumName: 'RecordingStatus' })
   status: RecordingStatus;
+
+  @ApiProperty({
+    enum: RecordingSource,
+    enumName: 'RecordingSource',
+    description:
+      'CLIENT — файл загрузил браузер, LIVEKIT_EGRESS — серверная запись',
+  })
+  source: RecordingSource;
 
   @ApiProperty({ example: 'video/webm' })
   mimeType: string;
@@ -120,6 +135,7 @@ export class RecordingDto {
       id: recording.id,
       title: recording.title,
       status: recording.status,
+      source: recording.source,
       mimeType: recording.mimeType,
       fileSize: recording.fileSize,
       duration: recording.duration,

@@ -169,6 +169,7 @@ export class ConferencesGateway
       const state = await this.events.buildState(current.conferenceId);
 
       socket.emit(CONFERENCE_EVENTS.state, state);
+      await this.events.publishCurrentRecording(current.conferenceId, socket);
 
       return { ...socket.data.joined, conferenceStatus: state.status };
     }
@@ -211,6 +212,7 @@ export class ConferencesGateway
       CONFERENCE_EVENTS.state,
       await this.events.buildState(conferenceId),
     );
+    await this.events.publishCurrentRecording(conferenceId, socket);
     await this.events.participantConnected(socket, conferenceId, participantId);
 
     return response;

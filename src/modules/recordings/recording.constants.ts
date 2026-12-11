@@ -2,6 +2,10 @@ export const RECORDING_MIME_TYPES = ['video/webm', 'video/mp4'] as const;
 
 export type RecordingMimeType = (typeof RECORDING_MIME_TYPES)[number];
 
+export const RECORDING_SOURCES = ['CLIENT', 'LIVEKIT_EGRESS'] as const;
+
+export type RecordingSourceName = (typeof RECORDING_SOURCES)[number];
+
 export const RECORDING_SCOPES = ['mine', 'shared', 'all'] as const;
 
 export type RecordingScope = (typeof RECORDING_SCOPES)[number];

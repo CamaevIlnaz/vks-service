@@ -27,9 +27,12 @@ function isInside(parent: string, child: string): boolean {
   );
 }
 
-export const recordingsConfig = registerAs('recordings', () => {
-  const dir = process.env.RECORDINGS_DIR?.trim() || 'storage/recordings';
-  const root = path.resolve(process.cwd(), dir);
+function resolvePrivateDir(
+  name: string,
+  raw: string | undefined,
+  fallback: string,
+): string {
+  const root = path.resolve(process.cwd(), raw?.trim() || fallback);
   const uploads = path.resolve(
     process.cwd(),
     process.env.UPLOADS_DIR?.trim() || 'uploads',
@@ -37,17 +40,51 @@ export const recordingsConfig = registerAs('recordings', () => {
   const publicDir = path.resolve(process.cwd(), 'public');
 
   if (root === process.cwd()) {
-    throw new Error('RECORDINGS_DIR не должен совпадать с корнем проекта');
+    throw new Error(`${name} не должен совпадать с корнем проекта`);
   }
 
   if (isInside(uploads, root) || isInside(publicDir, root)) {
     throw new Error(
-      'RECORDINGS_DIR не должен находиться в публичной директории uploads или public',
+      `${name} не должен находиться в публичной директории uploads или public`,
     );
   }
 
+  return root;
+}
+
+/** Путь MP4 внутри контейнера Egress. Клиент этот путь не передаёт. */
+function egressOutputDir(): string {
+  const raw = process.env.LIVEKIT_EGRESS_OUTPUT_DIR?.trim() || '/recordings';
+
+  if (
+    !raw.startsWith('/') ||
+    raw.includes('..') ||
+    raw.includes('\\') ||
+    raw.includes('\0')
+  ) {
+    throw new Error(
+      'LIVEKIT_EGRESS_OUTPUT_DIR должен быть абсолютным путём внутри контейнера Egress',
+    );
+  }
+
+  return raw.replace(/\/+$/, '') || '/recordings';
+}
+
+export const recordingsConfig = registerAs('recordings', () => {
+  const dir = resolvePrivateDir(
+    'RECORDINGS_DIR',
+    process.env.RECORDINGS_DIR,
+    'storage/recordings',
+  );
+
   return {
-    dir: root,
+    dir,
+    egressDir: resolvePrivateDir(
+      'LIVEKIT_EGRESS_DIR',
+      process.env.LIVEKIT_EGRESS_DIR,
+      dir,
+    ),
+    egressOutputDir: egressOutputDir(),
     maxBytes: parsePositiveInt(
       'RECORDING_MAX_BYTES',
       process.env.RECORDING_MAX_BYTES ?? String(1024 * 1024 * 1024),
