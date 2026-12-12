@@ -697,7 +697,8 @@ export class EgressRecordingsService implements OnModuleInit {
             fileSize: file.fileSize,
             duration: state.durationSeconds ?? current.duration,
             egressId: current.egressId ?? (state.egressId || null),
-            startedAt: current.startedAt ?? state.startedAt,
+            startedAt:
+              state.fileStartedAt ?? current.startedAt ?? state.startedAt,
             endedAt: state.endedAt ?? new Date(),
             completedAt: new Date(),
             errorMessage: null,

@@ -434,24 +434,28 @@ model RecordingTranscription {
 }
 
 /// Фрагмент речи одной аудиодорожки.
-/// startTime и endTime — миллисекунды от начала этого файла, не общего MP4.
+/// startTime и endTime — миллисекунды от начала аудиофайла, как их вернул GigaAM.
+/// videoStartTime и videoEndTime — те же реплики на шкале MP4. Пусто, если нет меток файлов.
 /// Повторная обработка дорожки сначала удаляет её сегменты, поэтому дублей не остаётся.
 model RecordingTranscriptSegment {
-  id            String  @id @default(uuid()) @db.Uuid
-  recordingId   String  @db.Uuid
-  audioTrackId  String  @db.Uuid
-  participantId String  @db.Uuid
-  startTime     Int
-  endTime       Int
-  text          String
-  /// Метки слов: [{ "text", "startTime", "endTime" }] в миллисекундах. Пусто, если модель их не дала.
-  words         Json?
+  id             String  @id @default(uuid()) @db.Uuid
+  recordingId    String  @db.Uuid
+  audioTrackId   String  @db.Uuid
+  participantId  String  @db.Uuid
+  startTime      Int
+  endTime        Int
+  videoStartTime Int?
+  videoEndTime   Int?
+  text           String
+  /// Метки слов относительно аудиофайла и, если шкала известна, относительно MP4.
+  words          Json?
 
   recording   RoomRecording         @relation(fields: [recordingId], references: [id], onDelete: Cascade)
   audioTrack  RecordingAudioTrack   @relation(fields: [audioTrackId], references: [id], onDelete: Cascade)
   participant ConferenceParticipant @relation(fields: [participantId], references: [id], onDelete: Restrict)
 
   @@index([recordingId, startTime])
+  @@index([recordingId, videoStartTime])
   @@index([audioTrackId])
   @@index([participantId])
   @@map("recording_transcript_segments")

@@ -219,8 +219,8 @@ export class RecordingsController {
   @ApiOperation({
     summary: 'Текст транскрипции',
     description:
-      'Те же права, что у просмотра записи. Время сегмента считается от начала аудиофайла участника, ' +
-      'а не от общего MP4. Имя участника берётся из conference_participants.',
+      'Те же права, что у просмотра записи. Реплики всех участников стоят на одной шкале MP4 и отсортированы по началу. ' +
+      'Имя берётся из conference_participants. Повторный запрос не запускает распознавание.',
   })
   @ApiParam({ name: 'id', format: 'uuid', description: 'id записи' })
   @ApiOkResponse({ type: RecordingTranscriptDto })

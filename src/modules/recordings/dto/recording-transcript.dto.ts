@@ -6,33 +6,32 @@ export class TranscriptWordDto {
   text: string;
 
   @ApiProperty({
-    example: 1200,
-    description: 'Миллисекунды от начала аудиофайла дорожки',
+    example: 12000,
+    description: 'Миллисекунды от начала MP4',
   })
   startTime: number;
 
-  @ApiProperty({ example: 1800 })
+  @ApiProperty({ example: 12800 })
   endTime: number;
 }
 
 export class TranscriptSegmentDto {
+  @ApiProperty({ format: 'uuid' })
+  id: string;
+
   @ApiProperty({ format: 'uuid' })
   participantId: string;
 
   @ApiProperty({ example: 'Ильназ' })
   participantName: string;
 
-  @ApiProperty({ format: 'uuid' })
-  audioTrackId: string;
-
   @ApiProperty({
-    example: 1200,
-    description:
-      'Миллисекунды от начала аудиофайла этой дорожки, не от начала общего MP4',
+    example: 12000,
+    description: 'Миллисекунды от начала общего MP4',
   })
   startTime: number;
 
-  @ApiProperty({ example: 4500 })
+  @ApiProperty({ example: 15500 })
   endTime: number;
 
   @ApiProperty({ example: 'Давайте обсудим архитектуру' })
@@ -41,7 +40,8 @@ export class TranscriptSegmentDto {
   @ApiPropertyOptional({
     type: [TranscriptWordDto],
     nullable: true,
-    description: 'Метки слов. null, если модель их не вернула',
+    description:
+      'Метки слов на шкале MP4. null, если модель их не вернула или их нельзя поставить на эту шкалу',
   })
   words: TranscriptWordDto[] | null;
 }
@@ -70,6 +70,18 @@ export class RecordingTranscriptDto {
   })
   status: RecordingTranscriptionStatus;
 
-  @ApiProperty({ type: [TranscriptSegmentDto] })
+  @ApiProperty({
+    type: Number,
+    nullable: true,
+    example: 1800000,
+    description: 'Длительность MP4 в миллисекундах. Пусто, пока файл не измерен',
+  })
+  duration: number | null;
+
+  @ApiProperty({
+    type: [TranscriptSegmentDto],
+    description:
+      'Реплики всех участников по времени MP4. Одновременная речь остаётся пересекающимися интервалами',
+  })
   segments: TranscriptSegmentDto[];
 }

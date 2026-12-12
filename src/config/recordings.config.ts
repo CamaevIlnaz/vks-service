@@ -70,6 +70,23 @@ function egressOutputDir(): string {
   return raw.replace(/\/+$/, '') || '/recordings';
 }
 
+export type RecordingQuality = '720p' | '1080p';
+
+/** Качество общего MP4. Пустое значение — 1080p. */
+export function parseRecordingQuality(
+  raw: string | undefined,
+): RecordingQuality {
+  const value = (raw ?? '1080p').trim().toLowerCase();
+
+  if (value === '720p' || value === '1080p') {
+    return value;
+  }
+
+  throw new Error(
+    `RECORDING_QUALITY должен быть 720p или 1080p, получено: ${raw}`,
+  );
+}
+
 export const recordingsConfig = registerAs('recordings', () => {
   const dir = resolvePrivateDir(
     'RECORDINGS_DIR',
@@ -98,5 +115,6 @@ export const recordingsConfig = registerAs('recordings', () => {
       60 *
       60 *
       1000,
+    quality: parseRecordingQuality(process.env.RECORDING_QUALITY),
   };
 });

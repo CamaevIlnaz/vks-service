@@ -13,12 +13,25 @@ import { Readable } from 'node:stream';
 import { ParticipantInfo_Kind } from '@livekit/protocol';
 import {
   AccessToken,
+  EgressStatus,
+  EncodingOptionsPreset,
+  ServerError,
   TrackSource,
+  type EgressInfo,
   type ParticipantInfo,
 } from 'livekit-server-sdk';
 import { io, type Socket } from 'socket.io-client';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { AppModule } from '../src/app.module.js';
+import { parseRecordingQuality } from '../src/config/recordings.config.js';
 import { setupApp } from '../src/app.setup.js';
 import {
   RecordingStatus,
@@ -28,7 +41,10 @@ import {
 } from '../src/generated/prisma/client.js';
 import { LivekitService } from '../src/modules/media/livekit.service.js';
 import {
+  compositeRecordingProfile,
   LiveKitEgressService,
+  mediaFileStartedAt,
+  toEgressState,
   type LiveKitEgressState,
 } from '../src/modules/media/livekit-egress.service.js';
 import { EgressRecordingsService } from '../src/modules/recordings/egress-recordings.service.js';
@@ -40,6 +56,7 @@ import {
   isFinalAttempt,
 } from '../src/modules/recordings/transcription-job.js';
 import type { TranscriptionProgress } from '../src/modules/recordings/transcription-job.js';
+import { timelineOffsetMs } from '../src/modules/recordings/transcript-timeline.js';
 import {
   errorForStatus,
   parseWorkerTranscript,
@@ -2048,7 +2065,11 @@ describe('транскрипция аудиодорожек', () => {
       },
     );
     expect(transcript.statusCode, transcript.body).toBe(200);
-    expect(transcript.json()).toEqual({ status: 'COMPLETED', segments: [] });
+    expect(transcript.json()).toEqual({
+      status: 'COMPLETED',
+      duration: null,
+      segments: [],
+    });
     expect(
       (
         await api('GET', `/recordings/${randomUUID()}/transcription-status`, {
@@ -2133,6 +2154,13 @@ describe('транскрипция аудиодорожек', () => {
     expect(started.json()).toMatchObject({ status: 'PENDING' });
     expect(calls).toEqual([]);
 
+    await prisma.roomRecording.update({
+      where: { id: recording.id },
+      data: {
+        startedAt: new Date('2026-12-12T10:00:00.000Z'),
+        duration: 30,
+      },
+    });
     await service.run(job);
 
     const transcript = await api(
@@ -2143,13 +2171,13 @@ describe('транскрипция аудиодорожек', () => {
       },
     );
     expect(transcript.statusCode, transcript.body).toBe(200);
-    expect(transcript.json()).toEqual({
+    expect(transcript.json()).toMatchObject({
       status: 'COMPLETED',
+      duration: 30_000,
       segments: [
         {
           participantId: call.participantId,
           participantName: 'Ильназ',
-          audioTrackId: ilnaz.id,
           startTime: 1200,
           endTime: 4500,
           text: 'Давайте обсудим архитектуру',
@@ -2158,14 +2186,19 @@ describe('транскрипция аудиодорожек', () => {
         {
           participantId: guestJoin.participantId,
           participantName: 'Марат',
-          audioTrackId: marat.id,
-          startTime: 300,
-          endTime: 2100,
+          startTime: 2300,
+          endTime: 4100,
           text: 'Согласен',
-          words: [{ text: 'Согласен', startTime: 300, endTime: 900 }],
+          words: [{ text: 'Согласен', startTime: 2300, endTime: 2900 }],
         },
       ],
     });
+    expect(transcript.json().segments).toHaveLength(2);
+    expect(
+      await prisma.recordingTranscriptSegment.findFirst({
+        where: { audioTrackId: marat.id },
+      }),
+    ).toMatchObject({ startTime: 300, endTime: 2100, videoStartTime: 2300 });
     expect(calls).toEqual([ilnaz.storageKey, marat.storageKey]);
     expect(ilnaz.storageKey.includes('..')).toBe(false);
     expect(path.isAbsolute(calls[0])).toBe(false);
@@ -2254,7 +2287,11 @@ describe('транскрипция аудиодорожек', () => {
         headers: owner.auth,
       },
     );
-    expect(transcript.json()).toEqual({ status: 'COMPLETED', segments: [] });
+    expect(transcript.json()).toEqual({
+      status: 'COMPLETED',
+      duration: null,
+      segments: [],
+    });
   });
 
   it('повторяет временную ошибку и не распознаёт готовую дорожку заново', async () => {
@@ -2390,5 +2427,413 @@ describe('транскрипция аудиодорожек', () => {
         where: { recordingId: missing.id },
       }),
     ).toMatchObject({ status: 'PROCESSING' });
+  });
+
+  it('отличает старт файла Egress от старта процесса', () => {
+    const session = 1_700_000_000_000_000_000n;
+    const file = 1_700_000_000_400_000_000n;
+    const state = toEgressState({
+      egressId: 'EG_sync',
+      roomName: 'room',
+      status: EgressStatus.EGRESS_COMPLETE,
+      startedAt: session,
+      endedAt: session + 5_000_000_000n,
+      error: '',
+      details: '',
+      fileResults: [
+        {
+          filename: '/recordings/not-used.mp4',
+          location: '',
+          startedAt: file,
+          endedAt: file + 4_500_000_000n,
+          duration: 4_500_000_000n,
+          size: 10n,
+        },
+      ],
+    } as EgressInfo);
+
+    expect(state.fileStartedAt).toBeInstanceOf(Date);
+    expect(state.startedAt).toBeInstanceOf(Date);
+    expect(state.fileStartedAt!.getTime() - state.startedAt!.getTime()).toBe(
+      400,
+    );
+    expect(
+      mediaFileStartedAt(
+        state.startedAt,
+        state.fileStartedAt ?? null,
+      )?.getTime(),
+    ).toBe(state.fileStartedAt!.getTime());
+    expect(mediaFileStartedAt(state.startedAt, null)).toEqual(state.startedAt);
+    expect(timelineOffsetMs(null, state.fileStartedAt ?? null)).toBeNull();
+  });
+
+  it('собирает реплики трёх участников на шкале MP4', async () => {
+    const ilnaz = await createUser('Ильназ');
+    const marat = await createUser('Марат');
+    const vera = await createUser('Вера');
+    const call = await openCall(ilnaz);
+    const maratJoin = await joinConference(
+      await connect(marat),
+      call.room.slug,
+    );
+    const veraJoin = await joinConference(await connect(vera), call.room.slug);
+    const phone = await connect(ilnaz);
+    const phoneJoin = await joinConference(phone, call.room.slug);
+    const again = await connect(ilnaz);
+    const againJoin = await joinConference(again, call.room.slug);
+    expect(phoneJoin.participantId).toBe(call.participantId);
+    expect(againJoin.participantId).toBe(call.participantId);
+    expect(phoneJoin.sessionId).not.toBe(call.sessionId);
+    expect(againJoin.sessionId).not.toBe(phoneJoin.sessionId);
+
+    const recording = await createRecording(ilnaz, call.room.id, {
+      title: 'Три участника',
+    });
+    const videoStartedAt = new Date('2026-12-12T12:00:00.000Z');
+    await prisma.roomRecording.update({
+      where: { id: recording.id },
+      data: { startedAt: videoStartedAt, duration: 60 },
+    });
+
+    const tracks = [
+      {
+        trackId: 'TR_open',
+        participantId: call.participantId,
+        sessionId: call.sessionId,
+        startedAt: '2026-12-12T12:00:00.000Z',
+        text: 'Начинаем',
+        startTime: 2000,
+        endTime: 3500,
+        word: { text: 'Начинаем', startTime: 2100, endTime: 2400 },
+      },
+      {
+        trackId: 'TR_phone',
+        participantId: phoneJoin.participantId,
+        sessionId: phoneJoin.sessionId,
+        startedAt: '2026-12-12T12:00:08.000Z',
+        text: 'Со второго устройства',
+        startTime: 0,
+        endTime: 400,
+      },
+      {
+        trackId: 'TR_marat',
+        participantId: maratJoin.participantId,
+        sessionId: maratJoin.sessionId,
+        startedAt: '2026-12-12T12:00:10.000Z',
+        text: 'Я подключился позже',
+        startTime: 400,
+        endTime: 2000,
+      },
+      {
+        trackId: 'TR_vera',
+        participantId: veraJoin.participantId,
+        sessionId: veraJoin.sessionId,
+        startedAt: '2026-12-12T12:00:05.000Z',
+        text: 'Говорю одновременно',
+        startTime: 6000,
+        endTime: 8000,
+      },
+      {
+        trackId: 'TR_back',
+        participantId: againJoin.participantId,
+        sessionId: againJoin.sessionId,
+        startedAt: '2026-12-12T12:00:20.000Z',
+        text: 'Я переподключился',
+        startTime: 100,
+        endTime: 900,
+      },
+      {
+        trackId: 'TR_none',
+        participantId: call.participantId,
+        sessionId: call.sessionId,
+        startedAt: '2026-12-12T12:00:00.000Z',
+        text: 'Без часов',
+        startTime: 0,
+        endTime: 500,
+        clearClock: true,
+      },
+    ] as const;
+
+    for (const track of tracks) {
+      const row = await seedTrack({
+        recordingId: recording.id,
+        participantId: track.participantId,
+        sessionId: track.sessionId,
+        trackId: track.trackId,
+        startedAt: track.startedAt,
+        bytes: oggHeader(),
+      });
+
+      if ('clearClock' in track) {
+        await prisma.recordingAudioTrack.update({
+          where: { id: row.id },
+          data: { startedAt: null },
+        });
+      }
+    }
+
+    mockWorker(async (storageKey) => {
+      const track = tracks.find((item) =>
+        storageKey.endsWith(`-${item.trackId}.ogg`),
+      );
+
+      if (!track) {
+        throw new Error(`неизвестная дорожка ${storageKey}`);
+      }
+
+      return {
+        segments: [
+          {
+            startTime: track.startTime,
+            endTime: track.endTime,
+            text: track.text,
+            words: 'word' in track ? [track.word] : null,
+          },
+        ],
+        durationMs: track.endTime,
+        processingMs: 5,
+        speech: true,
+      };
+    });
+
+    await api('POST', `/recordings/${recording.id}/transcribe`, {
+      headers: ilnaz.auth,
+    });
+    await app.get(RecordingTranscriptionService).run(jobFor(recording.id));
+
+    const load = () =>
+      api('GET', `/recordings/${recording.id}/transcript`, {
+        headers: ilnaz.auth,
+      });
+    const first = await load();
+    const second = await load();
+
+    expect(first.statusCode, first.body).toBe(200);
+    expect(second.json()).toEqual(first.json());
+    expect(first.json()).toMatchObject({
+      status: 'COMPLETED',
+      duration: 60_000,
+      segments: [
+        {
+          participantId: call.participantId,
+          participantName: 'Ильназ',
+          startTime: 2000,
+          endTime: 3500,
+          text: 'Начинаем',
+          words: [{ text: 'Начинаем', startTime: 2100, endTime: 2400 }],
+        },
+        {
+          participantId: call.participantId,
+          participantName: 'Ильназ',
+          startTime: 8000,
+          endTime: 8400,
+          text: 'Со второго устройства',
+          words: null,
+        },
+        {
+          participantId: maratJoin.participantId,
+          participantName: 'Марат',
+          startTime: 10400,
+          endTime: 12000,
+          text: 'Я подключился позже',
+          words: null,
+        },
+        {
+          participantId: veraJoin.participantId,
+          participantName: 'Вера',
+          startTime: 11000,
+          endTime: 13000,
+          text: 'Говорю одновременно',
+          words: null,
+        },
+        {
+          participantId: call.participantId,
+          participantName: 'Ильназ',
+          startTime: 20100,
+          endTime: 20900,
+          text: 'Я переподключился',
+          words: null,
+        },
+      ],
+    });
+    expect(first.json().segments).toHaveLength(5);
+    expect(
+      await prisma.recordingTranscriptSegment.count({
+        where: { recordingId: recording.id },
+      }),
+    ).toBe(6);
+    expect(
+      await prisma.recordingTranscriptSegment.findFirst({
+        where: { recordingId: recording.id, text: 'Я подключился позже' },
+      }),
+    ).toMatchObject({
+      startTime: 400,
+      endTime: 2000,
+      videoStartTime: 10400,
+      videoEndTime: 12000,
+    });
+    expect(
+      await prisma.recordingTranscriptSegment.findFirst({
+        where: { recordingId: recording.id, text: 'Без часов' },
+      }),
+    ).toMatchObject({
+      startTime: 0,
+      endTime: 500,
+      videoStartTime: null,
+      videoEndTime: null,
+    });
+    expect(
+      await prisma.recordingTranscriptSegment.findFirst({
+        where: { recordingId: recording.id, text: 'Начинаем' },
+      }),
+    ).toMatchObject({
+      startTime: 2000,
+      words: [
+        {
+          text: 'Начинаем',
+          startTime: 2100,
+          endTime: 2400,
+          videoStartTime: 2100,
+          videoEndTime: 2400,
+        },
+      ],
+    });
+  });
+});
+
+describe('качество общего MP4', () => {
+  function egressInfo(roomName: string): EgressInfo {
+    return {
+      egressId: 'EG_quality',
+      roomName,
+      status: EgressStatus.EGRESS_STARTING,
+    } as EgressInfo;
+  }
+
+  it('кодирует Room Composite в 1920×1080 и 30 FPS и не ставит этот пресет на OGG', async () => {
+    expect(parseRecordingQuality(undefined)).toBe('1080p');
+    expect(parseRecordingQuality(' 1080p ')).toBe('1080p');
+    expect(parseRecordingQuality('720p')).toBe('720p');
+    expect(() => parseRecordingQuality('4k')).toThrow(/720p или 1080p/);
+    expect(compositeRecordingProfile('1080p')).toEqual({
+      preset: EncodingOptionsPreset.H264_1080P_30,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+    });
+    expect(compositeRecordingProfile('720p')).toEqual({
+      preset: EncodingOptionsPreset.H264_720P_30,
+      width: 1280,
+      height: 720,
+      fps: 30,
+    });
+
+    const saved = vi
+      .mocked(egressApi.startRoomComposite)
+      .getMockImplementation();
+    vi.mocked(egressApi.startRoomComposite).mockRestore();
+    const client = Reflect.get(egressApi, 'client') as {
+      startEgress: (request: {
+        encoding: { case?: string; value?: number };
+        outputs?: Array<{
+          config?: {
+            case?: string;
+            value?: { filepath?: string };
+          };
+        }>;
+      }) => Promise<EgressInfo>;
+      startRoomCompositeEgress: (
+        roomName: string,
+        output: unknown,
+        options: { encodingOptions?: number },
+      ) => Promise<EgressInfo>;
+      startTrackEgress: (
+        roomName: string,
+        output: { filepath?: string },
+        trackId: string,
+      ) => Promise<EgressInfo>;
+    };
+    const startEgress = vi.spyOn(client, 'startEgress');
+    const legacy = vi.spyOn(client, 'startRoomCompositeEgress');
+    const track = vi.spyOn(client, 'startTrackEgress');
+
+    try {
+      const roomName = randomUUID();
+      const recordingId = randomUUID();
+      startEgress.mockResolvedValue(egressInfo(roomName));
+      await egressApi.startRoomComposite(roomName, recordingId);
+
+      expect(startEgress).toHaveBeenCalledTimes(1);
+      expect(startEgress.mock.calls[0][0].encoding).toEqual({
+        case: 'preset',
+        value: EncodingOptionsPreset.H264_1080P_30,
+      });
+      expect(legacy).not.toHaveBeenCalled();
+
+      startEgress.mockRejectedValue(
+        new ServerError(
+          'unimplemented',
+          'нет StartEgress',
+          501,
+          'unimplemented',
+        ),
+      );
+      legacy.mockResolvedValue(egressInfo(roomName));
+      await egressApi.startRoomComposite(randomUUID(), randomUUID());
+      expect(legacy.mock.calls[0][2]).toMatchObject({
+        encodingOptions: EncodingOptionsPreset.H264_1080P_30,
+        layout: 'grid',
+      });
+
+      const savedAudio = vi
+        .mocked(egressApi.startAudioTrack)
+        .getMockImplementation();
+      vi.mocked(egressApi.startAudioTrack).mockRestore();
+      startEgress.mockClear();
+      track.mockClear();
+      startEgress.mockResolvedValue(egressInfo(roomName));
+
+      try {
+        await egressApi.startAudioTrack(
+          roomName,
+          recordingId,
+          randomUUID(),
+          'TR_mic',
+        );
+      } finally {
+        vi.spyOn(egressApi, 'startAudioTrack').mockImplementation(
+          savedAudio ??
+            (async () => {
+              throw new Error('потерян mock startAudioTrack');
+            }),
+        );
+      }
+
+      const videoPresets = [
+        EncodingOptionsPreset.H264_1080P_30,
+        EncodingOptionsPreset.H264_720P_30,
+      ];
+      const audioPaths = [
+        ...startEgress.mock.calls.map((call) => {
+          expect(videoPresets).not.toContain(call[0].encoding.value);
+          const output = call[0].outputs[0]?.config;
+
+          return output?.case === 'file' ? (output.value.filepath ?? '') : '';
+        }),
+        ...track.mock.calls.map((call) => String(call[1].filepath ?? '')),
+      ];
+
+      expect(audioPaths.some((item) => item.endsWith('.ogg'))).toBe(true);
+    } finally {
+      startEgress.mockRestore();
+      legacy.mockRestore();
+      track.mockRestore();
+      vi.spyOn(egressApi, 'startRoomComposite').mockImplementation(
+        saved ??
+          (async () => {
+            throw new Error('потерян mock startRoomComposite');
+          }),
+      );
+    }
   });
 });

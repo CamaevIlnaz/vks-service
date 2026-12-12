@@ -12,6 +12,7 @@ import { participantDisplayName } from '../conferences/dto/participant.dto.js';
 import {
   LiveKitEgressError,
   LiveKitEgressService,
+  mediaFileStartedAt,
   type LiveKitEgressPhase,
   type LiveKitEgressState,
 } from '../media/livekit-egress.service.js';
@@ -596,7 +597,10 @@ export class RecordingAudioService {
 
     if (file.kind === 'ready') {
       await this.markReady(id, file.fileSize, {
-        startedAt: state.startedAt,
+        startedAt: mediaFileStartedAt(
+          state.startedAt,
+          state.fileStartedAt ?? null,
+        ),
         endedAt: state.endedAt ?? new Date(),
         duration: state.durationSecondsExact ?? null,
         egressId: state.egressId,

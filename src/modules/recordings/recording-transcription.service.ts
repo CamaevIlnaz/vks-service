@@ -25,6 +25,13 @@ import {
   TranscriptionQueueUnavailableError,
 } from './transcription-queue.js';
 import {
+  alignWords,
+  shiftToVideo,
+  timelineOffsetMs,
+  videoDurationMs,
+  type TimelineWord,
+} from './transcript-timeline.js';
+import {
   TranscriptionWorkerError,
   type TranscriptSegmentDraft,
   TranscriptionWorkerClient,
@@ -145,31 +152,63 @@ export class RecordingTranscriptionService {
   ): Promise<RecordingTranscriptDto> {
     await this.recordings.assertCanView(userId, recordingId);
     const row = await this.requireRow(recordingId);
-    const segments = await this.prisma.recordingTranscriptSegment.findMany({
+    const recording = await this.prisma.roomRecording.findUnique({
+      where: { id: recordingId },
+      select: { startedAt: true, duration: true },
+    });
+    const stored = await this.prisma.recordingTranscriptSegment.findMany({
       where: { recordingId },
       include: {
+        audioTrack: { select: { startedAt: true } },
         participant: {
           include: { user: { select: { name: true, avatarUrl: true } } },
         },
       },
-      orderBy: [
-        { audioTrack: { startedAt: 'asc' } },
-        { startTime: 'asc' },
-        { id: 'asc' },
-      ],
     });
+    const aligned = stored.map((segment) =>
+      this.placedSegment(recording?.startedAt ?? null, segment),
+    );
+    const changed = aligned.filter((item) => item.changed);
+
+    if (changed.length > 0) {
+      await this.prisma.$transaction(
+        changed.map((item) =>
+          this.prisma.recordingTranscriptSegment.update({
+            where: { id: item.segment.id },
+            data: {
+              videoStartTime: item.video?.videoStartTime ?? null,
+              videoEndTime: item.video?.videoEndTime ?? null,
+              words:
+                item.words === null
+                  ? Prisma.DbNull
+                  : (item.words as unknown as Prisma.InputJsonValue),
+            },
+          }),
+        ),
+      );
+    }
+
+    const segments = aligned
+      .filter((item) => item.video)
+      .map((item) => ({
+        id: item.segment.id,
+        participantId: item.segment.participantId,
+        participantName: participantDisplayName(item.segment.participant),
+        startTime: item.video!.videoStartTime,
+        endTime: item.video!.videoEndTime,
+        text: item.segment.text,
+        words: videoWords(item.words),
+      }))
+      .sort((left, right) => {
+        const byTime = left.startTime - right.startTime;
+
+        return byTime === 0 ? left.id.localeCompare(right.id) : byTime;
+      });
 
     return {
       status: row.status,
-      segments: segments.map((segment) => ({
-        participantId: segment.participantId,
-        participantName: participantDisplayName(segment.participant),
-        audioTrackId: segment.audioTrackId,
-        startTime: segment.startTime,
-        endTime: segment.endTime,
-        text: segment.text,
-        words: readWords(segment.words),
-      })),
+      duration: videoDurationMs(recording?.duration ?? null),
+      segments,
     };
   }
 
@@ -413,6 +452,19 @@ export class RecordingTranscriptionService {
   ): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT 1 FROM "recording_audio_tracks" WHERE "id" = ${track.id}::uuid FOR UPDATE`;
+      const recording = await tx.roomRecording.findUnique({
+        where: { id: track.recordingId },
+        select: { startedAt: true },
+      });
+      const audio = await tx.recordingAudioTrack.findUnique({
+        where: { id: track.id },
+        select: { startedAt: true },
+      });
+      const offset = timelineOffsetMs(
+        recording?.startedAt ?? null,
+        audio?.startedAt ?? null,
+      );
+
       await tx.recordingTranscriptSegment.deleteMany({
         where: { audioTrackId: track.id },
       });
@@ -422,19 +474,27 @@ export class RecordingTranscriptionService {
       }
 
       await tx.recordingTranscriptSegment.createMany({
-        data: segments.map((segment) => ({
-          recordingId: track.recordingId,
-          audioTrackId: track.id,
-          participantId: track.participantId,
-          startTime: segment.startTime,
-          endTime: segment.endTime,
-          text: segment.text,
-          ...(segment.words === null
-            ? {}
-            : {
-                words: segment.words as unknown as Prisma.InputJsonValue,
-              }),
-        })),
+        data: segments.map((segment) => {
+          const video =
+            offset === null
+              ? null
+              : shiftToVideo(offset, segment.startTime, segment.endTime);
+          const words = alignWords(segment.words, video ? offset : null);
+
+          return {
+            recordingId: track.recordingId,
+            audioTrackId: track.id,
+            participantId: track.participantId,
+            startTime: segment.startTime,
+            endTime: segment.endTime,
+            videoStartTime: video?.videoStartTime ?? null,
+            videoEndTime: video?.videoEndTime ?? null,
+            text: segment.text,
+            ...(words === null
+              ? {}
+              : { words: words as unknown as Prisma.InputJsonValue }),
+          };
+        }),
       });
     });
   }
@@ -496,6 +556,34 @@ export class RecordingTranscriptionService {
     return rows.map((row) => row.audioTrackId);
   }
 
+  private placedSegment<
+    T extends {
+      id: string;
+      startTime: number;
+      endTime: number;
+      videoStartTime: number | null;
+      videoEndTime: number | null;
+      words: Prisma.JsonValue;
+      audioTrack: { startedAt: Date | null };
+    },
+  >(videoStartedAt: Date | null, segment: T) {
+    const offset = timelineOffsetMs(
+      videoStartedAt,
+      segment.audioTrack.startedAt,
+    );
+    const video =
+      offset === null
+        ? null
+        : shiftToVideo(offset, segment.startTime, segment.endTime);
+    const words = alignWords(storedAudioWords(segment.words), offset);
+    const changed =
+      segment.videoStartTime !== (video?.videoStartTime ?? null) ||
+      segment.videoEndTime !== (video?.videoEndTime ?? null) ||
+      wordTimeline(segment.words) !== nextWordTimeline(words);
+
+    return { segment, video, words, changed };
+  }
+
   private async requireRow(recordingId: string): Promise<TranscriptionRow> {
     const row = await this.prisma.recordingTranscription.findUnique({
       where: { recordingId },
@@ -518,12 +606,74 @@ function toStatus(row: TranscriptionRow): RecordingTranscriptionStatusDto {
   };
 }
 
-function readWords(value: Prisma.JsonValue): TranscriptWordDto[] | null {
+function nextWordTimeline(words: TimelineWord[] | null): string {
+  return JSON.stringify({
+    words:
+      words?.map((word) => ({
+        text: word.text,
+        startTime: word.startTime,
+        endTime: word.endTime,
+      })) ?? [],
+    video:
+      words?.map((word) => [
+        word.videoStartTime ?? null,
+        word.videoEndTime ?? null,
+      ]) ?? [],
+  });
+}
+
+function wordTimeline(value: Prisma.JsonValue): string {
+  const words = storedAudioWords(value) ?? [];
+  const video = Array.isArray(value)
+    ? value.map((item) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return [null, null];
+        }
+
+        const record = item as Record<string, unknown>;
+
+        return [
+          typeof record.videoStartTime === 'number'
+            ? record.videoStartTime
+            : null,
+          typeof record.videoEndTime === 'number' ? record.videoEndTime : null,
+        ];
+      })
+    : [];
+
+  return JSON.stringify({ words, video });
+}
+
+function videoWords(words: TimelineWord[] | null): TranscriptWordDto[] | null {
+  if (!words) {
+    return null;
+  }
+
+  const visible: TranscriptWordDto[] = [];
+
+  for (const word of words) {
+    if (word.videoStartTime === undefined || word.videoEndTime === undefined) {
+      continue;
+    }
+
+    visible.push({
+      text: word.text,
+      startTime: word.videoStartTime,
+      endTime: word.videoEndTime,
+    });
+  }
+
+  return visible.length > 0 ? visible : null;
+}
+
+function storedAudioWords(
+  value: Prisma.JsonValue,
+): Array<{ text: string; startTime: number; endTime: number }> | null {
   if (!Array.isArray(value)) {
     return null;
   }
 
-  const words: TranscriptWordDto[] = [];
+  const words: Array<{ text: string; startTime: number; endTime: number }> = [];
 
   for (const item of value) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {

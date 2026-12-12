@@ -20,6 +20,7 @@ import {
   RECORDING_DURATION_MAX_SECONDS,
   UUID_PATTERN,
 } from '../recordings/recording.constants.js';
+import type { RecordingQuality } from '../../config/recordings.config.js';
 import {
   isLivekitNotFound,
   LivekitService,
@@ -58,9 +59,43 @@ export interface LiveKitEgressState {
   error: string | null;
   startedAt: Date | null;
   endedAt: Date | null;
+  /// Начало медиа в файле. У EgressInfo.startedAt это старт процесса, он бывает раньше.
+  fileStartedAt?: Date | null;
   durationSeconds: number | null;
   /** Дробные секунды из метаданных Egress. Нужны для выравнивания аудио относительно MP4. */
   durationSecondsExact?: number | null;
+}
+
+/**
+ * Профили общего MP4. Числа совпадают с applyPreset в LiveKit Egress:
+ * H264_1080P_30 — 1920×1080, 30 fps; H264_720P_30 — 1280×720, 30 fps.
+ * На отдельные OGG-дорожки эти пресеты не ставятся.
+ */
+export const COMPOSITE_RECORDING_PROFILES = {
+  '720p': {
+    preset: EncodingOptionsPreset.H264_720P_30,
+    width: 1280,
+    height: 720,
+    fps: 30,
+  },
+  '1080p': {
+    preset: EncodingOptionsPreset.H264_1080P_30,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  },
+} as const satisfies Record<
+  RecordingQuality,
+  {
+    preset: EncodingOptionsPreset;
+    width: number;
+    height: number;
+    fps: number;
+  }
+>;
+
+export function compositeRecordingProfile(quality: RecordingQuality) {
+  return COMPOSITE_RECORDING_PROFILES[quality];
 }
 
 export class LiveKitEgressError extends Error {
@@ -76,13 +111,16 @@ export class LiveKitEgressError extends Error {
 
 /**
  * Room Composite Egress: участники, общий звук и опубликованная демонстрация экрана.
- * Профиль 1280×720, 30 FPS. Файл пишет сам Egress, этот класс только вызывает API.
+ * Общий MP4 кодируется пресетом RECORDING_QUALITY, по умолчанию 1080p.
+ * Отдельные OGG микрофонов этот пресет не используют.
+ * Файл пишет сам Egress, этот класс только вызывает API.
  */
 @Injectable()
 export class LiveKitEgressService {
   private readonly logger = new Logger(LiveKitEgressService.name);
   private readonly client: EgressClient;
   private readonly outputDir: string;
+  private readonly compositePreset: EncodingOptionsPreset;
 
   constructor(
     configService: ConfigService,
@@ -91,6 +129,9 @@ export class LiveKitEgressService {
     this.outputDir = configService.getOrThrow<string>(
       'recordings.egressOutputDir',
     );
+    this.compositePreset = compositeRecordingProfile(
+      configService.getOrThrow<RecordingQuality>('recordings.quality'),
+    ).preset;
     this.client = new EgressClient(
       configService.getOrThrow<string>('livekit.apiUrl'),
       configService.getOrThrow<string>('livekit.apiKey'),
@@ -140,7 +181,7 @@ export class LiveKitEgressService {
           },
           encoding: {
             case: 'preset',
-            value: EncodingOptionsPreset.H264_720P_30,
+            value: this.compositePreset,
           },
           outputs: [
             new Output({
@@ -178,7 +219,7 @@ export class LiveKitEgressService {
         }),
         {
           layout: 'grid',
-          encodingOptions: EncodingOptionsPreset.H264_720P_30,
+          encodingOptions: this.compositePreset,
           audioOnly: false,
           videoOnly: false,
         },
@@ -335,6 +376,7 @@ export function toEgressState(
     error: diagnostic(info.error, info.details),
     startedAt: dateFromNanos(info.startedAt) ?? dateFromNanos(file?.startedAt),
     endedAt: dateFromNanos(info.endedAt) ?? dateFromNanos(file?.endedAt),
+    fileStartedAt: dateFromNanos(file?.startedAt),
     durationSeconds:
       secondsFromNanos(durationNanos) ??
       secondsBetween(info.startedAt, info.endedAt),
@@ -442,6 +484,19 @@ function diagnostic(
   }
 
   return text.slice(0, 500);
+}
+
+/**
+ * Момент t=0 внутри файла.
+ * FileInfo.startedAt — когда в файл пошли медиаданные.
+ * EgressInfo.startedAt — когда стартовал процесс, он может быть раньше и не совпадает с началом файла.
+ * Если метки файла нет, подставлять оценку нельзя.
+ */
+export function mediaFileStartedAt(
+  sessionStartedAt: Date | null,
+  fileStartedAt: Date | null,
+): Date | null {
+  return fileStartedAt ?? sessionStartedAt;
 }
 
 function dateFromNanos(value: bigint | undefined): Date | null {
