@@ -488,6 +488,36 @@ describe('медиатокен LiveKit', () => {
 });
 
 describe('webhook LiveKit', () => {
+  it('сохраняет подписанного служебного recorder и не доверяет одному префиксу identity', async () => {
+    const conferenceId = randomUUID();
+    const identity = 'EG_deployment_regression';
+    const body = JSON.stringify({
+      event: 'participant_joined',
+      id: 'EV_egress_recorder',
+      createdAt: '1700000000',
+      room: { sid: 'RM_test', name: conferenceId },
+      participant: { sid: 'PA_test', identity, kind: 'EGRESS' },
+    });
+    vi.mocked(livekit.removeParticipant).mockClear();
+    expect((await postWebhook(body, 'not-a-jwt')).statusCode).toBe(401);
+    expect((await postWebhook(body, await signWebhook(body))).statusCode).toBe(
+      200,
+    );
+    expect(livekit.removeParticipant).not.toHaveBeenCalled();
+    const standard = JSON.stringify({
+      ...JSON.parse(body),
+      id: 'EV_standard_with_egress_prefix',
+      participant: { sid: 'PA_test', identity, kind: 'STANDARD' },
+    });
+    expect(
+      (await postWebhook(standard, await signWebhook(standard))).statusCode,
+    ).toBe(200);
+    expect(livekit.removeParticipant).toHaveBeenCalledWith(
+      conferenceId,
+      identity,
+    );
+  });
+
   it('проверяет подпись, повторно обрабатывает событие и не закрывает WebSocket', async () => {
     const owner = await createUser();
     const room = await createRoom(owner);

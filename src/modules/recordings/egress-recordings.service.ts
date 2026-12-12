@@ -69,6 +69,9 @@ type SignalTarget = (
  * Серверная запись активной конференции через LiveKit Egress.
  * Клиентская загрузка файла остаётся в RecordingsService.
  */
+// Explicit forwardRef supplies the injection token; defer emitted ESM type metadata.
+type DeferredService<T> = T;
+
 @Injectable()
 export class EgressRecordingsService implements OnModuleInit {
   private readonly logger = new Logger(EgressRecordingsService.name);
@@ -82,7 +85,7 @@ export class EgressRecordingsService implements OnModuleInit {
     private readonly storage: StorageService,
     private readonly livekit: LiveKitEgressService,
     @Inject(forwardRef(() => ConferenceEventsService))
-    private readonly events: ConferenceEventsService,
+    private readonly events: DeferredService<ConferenceEventsService>,
   ) {}
 
   async onModuleInit(): Promise<void> {

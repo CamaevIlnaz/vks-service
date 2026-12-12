@@ -1,14 +1,18 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createTransport, type Transporter } from 'nodemailer';
 import { PASSWORD_RESET_TTL_SECONDS } from '../auth/auth.constants.js';
 
 @Injectable()
 export class MailService {
-  private readonly transporter: Transporter;
-  private readonly from: string;
+  private readonly transporter?: Transporter;
+  private readonly from?: string;
 
   constructor(configService: ConfigService) {
+    if (configService.get<boolean>('mail.enabled') === false) {
+      return;
+    }
+
     const port = configService.getOrThrow<number>('mail.port');
 
     this.from = configService.getOrThrow<string>('mail.from');
@@ -28,6 +32,12 @@ export class MailService {
   }
 
   sendPasswordReset(to: string, resetUrl: string): Promise<unknown> {
+    if (!this.transporter || !this.from) {
+      return Promise.reject(
+        new ServiceUnavailableException('Отправка почты временно отключена'),
+      );
+    }
+
     const minutes = PASSWORD_RESET_TTL_SECONDS / 60;
 
     return this.transporter.sendMail({

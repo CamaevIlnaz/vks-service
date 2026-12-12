@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { isUUID } from 'class-validator';
 import { ParticipantInfo, WebhookEvent } from 'livekit-server-sdk';
+import { ParticipantInfo_Kind } from '@livekit/protocol';
 import { ConferenceStatus, UserStatus } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { ConferencePresenceService } from '../conferences/conference-presence.service.js';
@@ -400,6 +401,10 @@ export class MediaService {
     const live = new Set<string>();
 
     for (const participant of participants) {
+      if (participant.kind === ParticipantInfo_Kind.EGRESS) {
+        continue;
+      }
+
       live.add(participant.identity);
       await this.syncLiveParticipant(conferenceId, participant.identity);
     }
@@ -434,6 +439,11 @@ export class MediaService {
   }
 
   private async onParticipantJoined(event: WebhookEvent): Promise<void> {
+    // Service recorders are authenticated by LiveKit, not by an application session.
+    if (event.participant?.kind === ParticipantInfo_Kind.EGRESS) {
+      return;
+    }
+
     const identity = event.participant?.identity;
     const roomName = event.room?.name;
 

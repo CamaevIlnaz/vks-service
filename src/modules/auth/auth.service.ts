@@ -6,6 +6,7 @@ import {
   InternalServerErrorException,
   Logger,
   OnModuleInit,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -28,6 +29,7 @@ const ARGON2_OPTIONS = { type: argon2.argon2id } as const;
 export class AuthService implements OnModuleInit {
   private readonly logger = new Logger(AuthService.name);
   private readonly appUrl: string;
+  private readonly mailEnabled: boolean;
   private dummyPasswordHash: string;
 
   constructor(
@@ -39,6 +41,7 @@ export class AuthService implements OnModuleInit {
     configService: ConfigService,
   ) {
     this.appUrl = configService.getOrThrow<string>('mail.appUrl');
+    this.mailEnabled = configService.get<boolean>('mail.enabled') !== false;
   }
 
   async onModuleInit(): Promise<void> {
@@ -121,6 +124,12 @@ export class AuthService implements OnModuleInit {
    * Ошибка SMTP пробрасывается: на сервере видно, что письмо не ушло.
    */
   async requestPasswordReset(email: string): Promise<void> {
+    if (!this.mailEnabled) {
+      throw new ServiceUnavailableException(
+        'Отправка почты временно отключена',
+      );
+    }
+
     const user = await this.usersService.findByEmail(email);
 
     if (!user || user.status !== UserStatus.ACTIVE) {

@@ -58,6 +58,10 @@ function requiredAppUrl(): string {
 }
 
 export const mailConfig = registerAs('mail', () => {
+  if (process.env.MAIL_ENABLED?.trim().toLowerCase() === 'false') {
+    return { enabled: false, appUrl: requiredAppUrl() };
+  }
+
   const host = required('SMTP_HOST').toLowerCase();
 
   if (!YANDEX_SMTP_HOSTS.has(host)) {
@@ -80,6 +84,7 @@ export const mailConfig = registerAs('mail', () => {
   }
 
   return {
+    enabled: true,
     host,
     port,
     user,

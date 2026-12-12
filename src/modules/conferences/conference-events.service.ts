@@ -45,6 +45,9 @@ export function conferenceRoom(conferenceId: string): string {
  * Методы, меняющие присутствие, вызываются под `ConferencePresenceService.withRoomLock`.
  * Ошибка рассылки не отменяет уже сохранённое в БД изменение, поэтому только логируется.
  */
+// Explicit forwardRef supplies the injection token; defer emitted ESM type metadata.
+type DeferredService<T> = T;
+
 @Injectable()
 export class ConferenceEventsService {
   private readonly logger = new Logger(ConferenceEventsService.name);
@@ -58,7 +61,7 @@ export class ConferenceEventsService {
     @Inject(forwardRef(() => CollaborationService))
     private readonly collaboration: CollaborationService,
     @Inject(forwardRef(() => EgressRecordingsService))
-    private readonly recordings: EgressRecordingsService,
+    private readonly recordings: DeferredService<EgressRecordingsService>,
   ) {}
 
   bindServer(server: Namespace): void {
