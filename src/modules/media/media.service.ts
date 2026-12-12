@@ -29,6 +29,7 @@ import {
   participantStateName,
 } from './livekit.service.js';
 import { EgressRecordingsService } from '../recordings/egress-recordings.service.js';
+import { RecordingAudioService } from '../recordings/recording-audio.service.js';
 import { toEgressState } from './livekit-egress.service.js';
 import { MediaPresenceService } from './media-presence.service.js';
 
@@ -60,6 +61,8 @@ export class MediaService {
     private readonly roomAccess: RoomAccessService,
     @Inject(forwardRef(() => EgressRecordingsService))
     private readonly egressRecordings: EgressRecordingsService,
+    @Inject(forwardRef(() => RecordingAudioService))
+    private readonly audio: RecordingAudioService,
   ) {}
 
   async createToken(
@@ -295,6 +298,13 @@ export class MediaService {
       case 'participant_left':
       case 'participant_connection_aborted':
         this.onParticipantLeft(event);
+        await this.audio.onParticipantLeft(event);
+        break;
+      case 'track_published':
+        await this.audio.onTrackPublished(event);
+        break;
+      case 'track_unpublished':
+        await this.audio.onTrackUnpublished(event);
         break;
       case 'room_finished':
         this.onRoomFinished(event);

@@ -38,6 +38,7 @@ import {
   type RecordingSocketEvent,
 } from './recording-signal.js';
 import { UUID_PATTERN } from './recording.constants.js';
+import { RecordingAudioService } from './recording-audio.service.js';
 import { StorageService } from './storage.service.js';
 
 const LIVE_STATUSES: RecordingStatus[] = [
@@ -84,6 +85,7 @@ export class EgressRecordingsService implements OnModuleInit {
     private readonly roomAccess: RoomAccessService,
     private readonly storage: StorageService,
     private readonly livekit: LiveKitEgressService,
+    private readonly audio: RecordingAudioService,
     @Inject(forwardRef(() => ConferenceEventsService))
     private readonly events: DeferredService<ConferenceEventsService>,
   ) {}
@@ -133,6 +135,14 @@ export class EgressRecordingsService implements OnModuleInit {
         recording.status === RecordingStatus.RECORDING
       ) {
         this.publish(recording, RECORDING_SOCKET_EVENTS.started);
+
+        try {
+          await this.audio.syncTracks(recording.id);
+        } catch (error) {
+          this.logger.error(
+            `Не удалось запустить аудиотреки записи ${recording.id}: ${errorText(error)}`,
+          );
+        }
       }
 
       return RecordingDto.fromEntity(recording, userId);
@@ -200,14 +210,15 @@ export class EgressRecordingsService implements OnModuleInit {
       select: { egressId: true, source: true },
     });
 
-    if (
-      recording?.source !== RecordingSource.LIVEKIT_EGRESS ||
-      !recording.egressId
-    ) {
+    if (recording?.source !== RecordingSource.LIVEKIT_EGRESS) {
       return;
     }
 
-    await this.stopQuiet(recording.egressId);
+    await this.audio.stopAll(id);
+
+    if (recording.egressId) {
+      await this.stopQuiet(recording.egressId);
+    }
   }
 
   async publishCurrent(
@@ -238,6 +249,11 @@ export class EgressRecordingsService implements OnModuleInit {
   }
 
   async handleState(state: LiveKitEgressState): Promise<void> {
+    if (state.audioFile) {
+      await this.audio.handleEgress(state);
+      return;
+    }
+
     const id = await this.lookupId(state);
 
     if (!id) {
@@ -352,8 +368,9 @@ export class EgressRecordingsService implements OnModuleInit {
         orderBy: { createdAt: 'asc' },
         take: 100,
       });
+      const videoStates = states.filter((state) => !state.audioFile);
       const byEgress = new Map(
-        states
+        videoStates
           .filter((state) => state.egressId)
           .map((state) => [state.egressId, state]),
       );
@@ -365,7 +382,7 @@ export class EgressRecordingsService implements OnModuleInit {
 
         const state =
           (recording.egressId ? byEgress.get(recording.egressId) : undefined) ??
-          states.find((item) => item.recordingId === recording.id) ??
+          videoStates.find((item) => item.recordingId === recording.id) ??
           null;
 
         if (state) {
@@ -398,6 +415,8 @@ export class EgressRecordingsService implements OnModuleInit {
 
         await this.fail(recording.id, 'Запись не найдена в LiveKit Egress');
       }
+
+      await this.audio.reconcile(states, now);
     } finally {
       this.reconciling = false;
     }
@@ -574,6 +593,14 @@ export class EgressRecordingsService implements OnModuleInit {
 
     if (!snapshot) {
       return;
+    }
+
+    try {
+      await this.audio.stopAll(id);
+    } catch (error) {
+      this.logger.error(
+        `Не удалось остановить аудиотреки записи ${id}: ${errorText(error)}`,
+      );
     }
 
     if (snapshot.stopped && snapshot.recording) {
@@ -768,6 +795,14 @@ export class EgressRecordingsService implements OnModuleInit {
   }
 
   private async fail(id: string, message: string): Promise<void> {
+    try {
+      await this.audio.stopAll(id);
+    } catch (error) {
+      this.logger.error(
+        `Не удалось остановить аудиотреки записи ${id}: ${errorText(error)}`,
+      );
+    }
+
     const updated = await this.prisma.roomRecording.updateMany({
       where: { id, deletedAt: null, status: { in: LIVE_STATUSES } },
       data: {

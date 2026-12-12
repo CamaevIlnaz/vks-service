@@ -10,7 +10,12 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { AccessToken } from 'livekit-server-sdk';
+import { ParticipantInfo_Kind } from '@livekit/protocol';
+import {
+  AccessToken,
+  TrackSource,
+  type ParticipantInfo,
+} from 'livekit-server-sdk';
 import { io, type Socket } from 'socket.io-client';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AppModule } from '../src/app.module.js';
@@ -27,6 +32,7 @@ import {
   type LiveKitEgressState,
 } from '../src/modules/media/livekit-egress.service.js';
 import { EgressRecordingsService } from '../src/modules/recordings/egress-recordings.service.js';
+import { RecordingAudioService } from '../src/modules/recordings/recording-audio.service.js';
 import { RecordingsService } from '../src/modules/recordings/recordings.service.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 
@@ -226,11 +232,35 @@ async function joinConference(socket: Socket, slug: string) {
     .timeout(EVENT_TIMEOUT_MS)
     .emitWithAck('conference:join', {
       slug,
-    })) as { conferenceId?: string; error?: unknown };
+    })) as {
+    conferenceId?: string;
+    sessionId?: string;
+    participantId?: string;
+    error?: unknown;
+  };
 
   expect(ack.error, JSON.stringify(ack)).toBeUndefined();
 
-  return ack.conferenceId as string;
+  return {
+    conferenceId: ack.conferenceId as string,
+    sessionId: ack.sessionId as string,
+    participantId: ack.participantId as string,
+  };
+}
+
+async function openCall(owner: TestUser) {
+  const room = await createRoom(owner);
+  const socket = await connect(owner);
+  const joined = await joinConference(socket, room.slug);
+  mediaRooms.add(joined.conferenceId);
+
+  return {
+    room,
+    socket,
+    conferenceId: joined.conferenceId,
+    sessionId: joined.sessionId,
+    participantId: joined.participantId,
+  };
 }
 
 async function signWebhook(body: string): Promise<string> {
@@ -388,6 +418,25 @@ beforeAll(async () => {
   vi.spyOn(egressApi, 'list').mockImplementation(async () => [
     ...egresses.values(),
   ]);
+  vi.spyOn(egressApi, 'startAudioTrack').mockImplementation(
+    async (roomName, recordingId, sessionId, trackId) => {
+      const state: LiveKitEgressState = {
+        egressId: `EGA_${trackId}`,
+        roomName,
+        recordingId: null,
+        audioFile: { recordingId, sessionId, trackId },
+        status: 'active',
+        error: null,
+        startedAt: new Date('2026-12-11T12:00:01.500Z'),
+        endedAt: null,
+        durationSeconds: null,
+        durationSecondsExact: null,
+      };
+      egresses.set(state.egressId, state);
+
+      return state;
+    },
+  );
 });
 
 afterAll(async () => {
@@ -400,6 +449,14 @@ afterAll(async () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
 
       const owned = { owner: { email: { endsWith: `@${EMAIL_DOMAIN}` } } };
+      await prisma.roomRecording.deleteMany({
+        where: {
+          OR: [
+            { createdBy: { email: { endsWith: `@${EMAIL_DOMAIN}` } } },
+            { room: { owner: { email: { endsWith: `@${EMAIL_DOMAIN}` } } } },
+          ],
+        },
+      });
       await prisma.conferenceParticipantSession.deleteMany({
         where: { participant: { conference: { room: owned } } },
       });
@@ -413,14 +470,6 @@ afterAll(async () => {
         where: { conference: { room: owned } },
       });
       await prisma.conference.deleteMany({ where: { room: owned } });
-      await prisma.roomRecording.deleteMany({
-        where: {
-          OR: [
-            { createdBy: { email: { endsWith: `@${EMAIL_DOMAIN}` } } },
-            { room: { owner: { email: { endsWith: `@${EMAIL_DOMAIN}` } } } },
-          ],
-        },
-      });
       await prisma.room.deleteMany({
         where: { owner: { email: { endsWith: `@${EMAIL_DOMAIN}` } } },
       });
@@ -1249,15 +1298,6 @@ describe('записи комнат', () => {
 });
 
 describe('серверная запись LiveKit Egress', () => {
-  async function openCall(owner: TestUser) {
-    const room = await createRoom(owner);
-    const socket = await connect(owner);
-    const conferenceId = await joinConference(socket, room.slug);
-    mediaRooms.add(conferenceId);
-
-    return { room, socket, conferenceId };
-  }
-
   function serverPayload(roomId: string, title = 'Серверная запись') {
     return { roomId, title, source: 'LIVEKIT_EGRESS' };
   }
@@ -1552,5 +1592,286 @@ describe('серверная запись LiveKit Egress', () => {
       status: RecordingStatus.FAILED,
       errorMessage: 'Запись не найдена в LiveKit Egress',
     });
+  });
+});
+
+describe('аудиодорожки микрофонов', () => {
+  function microphone(
+    identity: string,
+    trackId: string,
+    source = TrackSource.MICROPHONE,
+  ): ParticipantInfo {
+    return {
+      identity,
+      kind: ParticipantInfo_Kind.STANDARD,
+      tracks: [{ sid: trackId, source }],
+    } as ParticipantInfo;
+  }
+
+  function ogg(): Buffer {
+    const buffer = Buffer.alloc(32);
+    buffer.write('OggS', 0, 'ascii');
+
+    return buffer;
+  }
+
+  async function publishTrack(
+    conferenceId: string,
+    sessionId: string,
+    trackId: string,
+  ) {
+    const body = JSON.stringify({
+      event: 'track_published',
+      id: `EV_pub_${trackId}`,
+      createdAt: '1700000000',
+      room: { sid: 'RM_test', name: conferenceId },
+      participant: { sid: 'PA_test', identity: sessionId, kind: 'STANDARD' },
+      track: { sid: trackId, source: 'MICROPHONE', type: 'AUDIO' },
+    });
+
+    return postWebhook(body, await signWebhook(body));
+  }
+
+  it('пишет микрофоны участников и не дублирует тот же trackId', async () => {
+    const anna = await createUser('Анна');
+    const boris = await createUser('Борис');
+    const vera = await createUser('Вера');
+    const call = await openCall(anna);
+    const borisJoin = await joinConference(
+      await connect(boris),
+      call.room.slug,
+    );
+    const veraJoin = await joinConference(await connect(vera), call.room.slug);
+    const livekit = app.get(LivekitService);
+    const tracks = [
+      microphone(call.sessionId, 'TR_anna'),
+      microphone(borisJoin.sessionId, 'TR_boris'),
+      microphone(veraJoin.sessionId, 'TR_vera'),
+      microphone(call.sessionId, 'TR_screen', TrackSource.SCREEN_SHARE_AUDIO),
+    ];
+    vi.mocked(livekit.listParticipants).mockResolvedValue(tracks);
+    vi.mocked(egressApi.startAudioTrack).mockClear();
+
+    try {
+      const created = await api('POST', '/recordings', {
+        headers: anna.auth,
+        payload: {
+          roomId: call.room.id,
+          title: 'Три микрофона',
+          source: 'LIVEKIT_EGRESS',
+        },
+      });
+
+      expect(created.statusCode, created.body).toBe(201);
+      const recordingId = (created.json() as RecordingBody).id;
+      const listed = await api(
+        'GET',
+        `/recordings/${recordingId}/audio-tracks`,
+        {
+          headers: anna.auth,
+        },
+      );
+
+      expect(listed.statusCode, listed.body).toBe(200);
+      expect(listed.json().items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            trackId: 'TR_anna',
+            sessionId: call.sessionId,
+            participant: { id: call.participantId, name: 'Анна' },
+            status: 'RECORDING',
+          }),
+          expect.objectContaining({
+            trackId: 'TR_boris',
+            participant: expect.objectContaining({ name: 'Борис' }),
+          }),
+          expect.objectContaining({ trackId: 'TR_vera' }),
+        ]),
+      );
+      expect(listed.json().items).toHaveLength(3);
+      expect(vi.mocked(egressApi.startAudioTrack)).toHaveBeenCalledTimes(3);
+
+      await app.get(RecordingAudioService).syncTracks(recordingId);
+      expect(vi.mocked(egressApi.startAudioTrack)).toHaveBeenCalledTimes(3);
+
+      const gleb = await createUser('Глеб');
+      const glebJoin = await joinConference(
+        await connect(gleb),
+        call.room.slug,
+      );
+      vi.mocked(livekit.listParticipants).mockResolvedValue([
+        ...tracks,
+        microphone(glebJoin.sessionId, 'TR_gleb'),
+      ]);
+      expect(
+        (await publishTrack(call.conferenceId, glebJoin.sessionId, 'TR_gleb'))
+          .statusCode,
+      ).toBe(200);
+      expect(
+        await prisma.recordingAudioTrack.count({
+          where: { recordingId, trackId: 'TR_gleb' },
+        }),
+      ).toBe(1);
+
+      const unpublished = JSON.stringify({
+        event: 'track_unpublished',
+        id: 'EV_unpub_boris',
+        createdAt: '1700000000',
+        room: { name: call.conferenceId },
+        participant: { identity: borisJoin.sessionId, kind: 'STANDARD' },
+        track: { sid: 'TR_boris', source: 'MICROPHONE' },
+      });
+      expect(
+        (await postWebhook(unpublished, await signWebhook(unpublished)))
+          .statusCode,
+      ).toBe(200);
+      expect(
+        await prisma.recordingAudioTrack.findFirst({
+          where: { recordingId, trackId: 'TR_boris' },
+        }),
+      ).toMatchObject({ status: 'STOPPING' });
+
+      vi.mocked(livekit.listParticipants).mockResolvedValue([
+        microphone(borisJoin.sessionId, 'TR_boris_2'),
+      ]);
+      expect(
+        (
+          await publishTrack(
+            call.conferenceId,
+            borisJoin.sessionId,
+            'TR_boris_2',
+          )
+        ).statusCode,
+      ).toBe(200);
+
+      const phone = await connect(anna);
+      const phoneJoin = await joinConference(phone, call.room.slug);
+      expect(phoneJoin.participantId).toBe(call.participantId);
+      expect(phoneJoin.sessionId).not.toBe(call.sessionId);
+      vi.mocked(livekit.listParticipants).mockResolvedValue([
+        microphone(phoneJoin.sessionId, 'TR_phone'),
+      ]);
+      expect(
+        (await publishTrack(call.conferenceId, phoneJoin.sessionId, 'TR_phone'))
+          .statusCode,
+      ).toBe(200);
+
+      const annaTracks = await prisma.recordingAudioTrack.findMany({
+        where: { recordingId, participantId: call.participantId },
+      });
+      expect(annaTracks.map((item) => item.sessionId).sort()).toEqual(
+        [call.sessionId, phoneJoin.sessionId].sort(),
+      );
+      expect(
+        await prisma.recordingAudioTrack.count({
+          where: { recordingId, sessionId: borisJoin.sessionId },
+        }),
+      ).toBe(2);
+    } finally {
+      vi.mocked(livekit.listParticipants).mockResolvedValue([]);
+    }
+  });
+
+  it('сохраняет метки Egress и не роняет MP4 из-за ошибки одной дорожки', async () => {
+    const owner = await createUser('Автор');
+    const other = await createUser('Второй');
+    const call = await openCall(owner);
+    const otherJoin = await joinConference(
+      await connect(other),
+      call.room.slug,
+    );
+    const livekit = app.get(LivekitService);
+    vi.mocked(livekit.listParticipants).mockResolvedValue([
+      microphone(otherJoin.sessionId, 'TR_bad'),
+      microphone(call.sessionId, 'TR_ok'),
+    ]);
+    vi.mocked(egressApi.startAudioTrack).mockRejectedValueOnce(
+      new Error('encoder failed'),
+    );
+
+    try {
+      const created = await api('POST', '/recordings', {
+        headers: owner.auth,
+        payload: {
+          roomId: call.room.id,
+          title: 'С ошибкой дорожки',
+          source: 'LIVEKIT_EGRESS',
+        },
+      });
+
+      expect(created.statusCode, created.body).toBe(201);
+      const body = created.json() as RecordingBody;
+      expect(body.status).toBe('RECORDING');
+      expect(
+        await prisma.recordingAudioTrack.findMany({
+          where: { recordingId: body.id },
+          orderBy: { trackId: 'asc' },
+        }),
+      ).toEqual([
+        expect.objectContaining({ trackId: 'TR_bad', status: 'FAILED' }),
+        expect.objectContaining({ trackId: 'TR_ok', status: 'RECORDING' }),
+      ]);
+
+      const track = await prisma.recordingAudioTrack.findFirstOrThrow({
+        where: { recordingId: body.id, trackId: 'TR_ok' },
+      });
+      const stopped = await api('POST', `/recordings/${body.id}/stop`, {
+        headers: owner.auth,
+      });
+      expect(stopped.statusCode, stopped.body).toBe(200);
+      expect(vi.mocked(egressApi.stop)).toHaveBeenCalledWith(track.egressId);
+      expect(
+        await prisma.roomRecording.findUnique({ where: { id: body.id } }),
+      ).toMatchObject({
+        status: expect.stringMatching(/STOPPING|PROCESSING/),
+      });
+      await mkdir(path.dirname(path.join(recordingsDir, track.storageKey)), {
+        recursive: true,
+      });
+      await writeFile(path.join(recordingsDir, track.storageKey), ogg());
+      const startedMs = Date.parse('2026-12-11T12:00:01.500Z');
+      const ended = JSON.stringify({
+        event: 'egress_ended',
+        id: 'EV_audio_ok',
+        createdAt: '1700000000',
+        egressInfo: {
+          egressId: track.egressId,
+          roomName: call.conferenceId,
+          status: 'EGRESS_COMPLETE',
+          startedAt: String(startedMs * 1_000_000),
+          endedAt: String((startedMs + 12_500) * 1_000_000),
+          fileResults: [
+            {
+              filename: `/recordings/${track.storageKey}`,
+              duration: '12500000000',
+              size: '32',
+            },
+          ],
+        },
+      });
+      expect(
+        (await postWebhook(ended, await signWebhook(ended))).statusCode,
+      ).toBe(200);
+
+      const ready = await api('GET', `/recordings/${body.id}/audio-tracks`, {
+        headers: owner.auth,
+      });
+      expect(ready.json().items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            trackId: 'TR_ok',
+            status: 'READY',
+            duration: 12.5,
+            startedAt: '2026-12-11T12:00:01.500Z',
+            fileSize: '32',
+          }),
+        ]),
+      );
+      expect(
+        await prisma.roomRecording.findUnique({ where: { id: body.id } }),
+      ).not.toMatchObject({ status: RecordingStatus.FAILED });
+    } finally {
+      vi.mocked(livekit.listParticipants).mockResolvedValue([]);
+    }
   });
 });

@@ -33,6 +33,16 @@ export type EgressFileInspection =
   | { kind: 'invalid'; reason: string }
   | { kind: 'ready'; storageKey: string; fileSize: number | null };
 
+export type AudioFileInspection =
+  | { kind: 'missing' }
+  | { kind: 'invalid'; reason: string }
+  | { kind: 'ready'; fileSize: bigint };
+
+const AUDIO_KEY = new RegExp(
+  `^${UUID_PATTERN.source.slice(1, -1)}/audio/${UUID_PATTERN.source.slice(1, -1)}-[A-Za-z0-9_]{1,64}\\.ogg$`,
+  'i',
+);
+
 const FILE_SIZE_LIMIT = 2_147_483_647;
 
 /**
@@ -156,6 +166,46 @@ export class StorageService {
     };
   }
 
+  /** Проверяет OGG микрофона по ключу, который сервер сам собрал. Чужой путь не принимает. */
+  async inspectAudioOgg(storageKey: string): Promise<AudioFileInspection> {
+    if (!AUDIO_KEY.test(storageKey)) {
+      return { kind: 'invalid', reason: 'Файл аудиодорожки не найден' };
+    }
+
+    const filePath = path.resolve(this.egressRoot, storageKey);
+
+    if (!this.inside(this.egressRoot, filePath)) {
+      return { kind: 'invalid', reason: 'Файл аудиодорожки не найден' };
+    }
+
+    let info;
+
+    try {
+      info = await lstat(filePath);
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') {
+        return { kind: 'missing' };
+      }
+
+      throw error;
+    }
+
+    if (!info.isFile() || info.size < 4) {
+      return {
+        kind: 'invalid',
+        reason: 'Файл аудиодорожки пуст или повреждён',
+      };
+    }
+
+    const header = await readHeader(filePath);
+
+    if (header.subarray(0, 4).toString('ascii') !== 'OggS') {
+      return { kind: 'invalid', reason: 'Содержимое файла не является OGG' };
+    }
+
+    return { kind: 'ready', fileSize: BigInt(info.size) };
+  }
+
   /** Удаляет готовый файл и незавершённый кусок этой записи. Чужие ключи не принимает. */
   async remove(recordingId: string): Promise<void> {
     if (!UUID_PATTERN.test(recordingId)) {
@@ -170,6 +220,8 @@ export class StorageService {
       for (const name of names) {
         await this.removeOwned(root, name, recordingId);
       }
+
+      await this.removeAudioDir(root, recordingId);
     }
   }
 
@@ -245,6 +297,32 @@ export class StorageService {
       !relative.startsWith('..') &&
       !path.isAbsolute(relative)
     );
+  }
+
+  private async removeAudioDir(
+    root: string,
+    recordingId: string,
+  ): Promise<void> {
+    const directory = path.resolve(root, recordingId, 'audio');
+
+    if (!this.inside(root, directory)) {
+      return;
+    }
+
+    try {
+      await rm(directory, { recursive: true, force: true });
+    } catch (error) {
+      if (errorCode(error) === 'EACCES' || errorCode(error) === 'ENOENT') {
+        if (errorCode(error) === 'EACCES') {
+          this.logger.warn(
+            `Нет прав удалить аудио записи ${recordingId}: каталог доступен только для чтения`,
+          );
+        }
+        return;
+      }
+
+      throw error;
+    }
   }
 
   private async removeOwned(

@@ -4,6 +4,7 @@ import { ConferencesModule } from '../conferences/conferences.module.js';
 import { MediaModule } from '../media/media.module.js';
 import { RoomAccessModule } from '../rooms/room-access.module.js';
 import { EgressRecordingsService } from './egress-recordings.service.js';
+import { RecordingAudioService } from './recording-audio.service.js';
 import { RecordingBodyParser } from './recording-upload.js';
 import { RecordingsController } from './recordings.controller.js';
 import { RecordingsScheduler } from './recordings.scheduler.js';
@@ -20,11 +21,12 @@ import { StorageService } from './storage.service.js';
   controllers: [RecordingsController],
   providers: [
     RecordingsService,
+    RecordingAudioService,
     EgressRecordingsService,
     StorageService,
     RecordingsScheduler,
     RecordingBodyParser,
   ],
-  exports: [EgressRecordingsService],
+  exports: [EgressRecordingsService, RecordingAudioService],
 })
 export class RecordingsModule {}

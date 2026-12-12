@@ -48,11 +48,13 @@ import {
   RecordingShareDto,
   RecordingShareListDto,
 } from './dto/recording-share.dto.js';
+import { RecordingAudioTrackListDto } from './dto/recording-audio-track.dto.js';
 import { RecordingDto, RecordingListDto } from './dto/recording.dto.js';
 import { UpdateRecordingDto } from './dto/update-recording.dto.js';
 import { UploadRecordingQueryDto } from './dto/upload-recording-query.dto.js';
 import { oneHeader, parseContentLength } from './recording-file.js';
 import { requestStream } from './recording-upload.js';
+import { RecordingAudioService } from './recording-audio.service.js';
 import { RecordingsService } from './recordings.service.js';
 
 const UNAUTHORIZED = 'Нет или недействителен access token';
@@ -64,7 +66,10 @@ const SHARE_HINT =
 @ApiBearerAuth()
 @Controller('recordings')
 export class RecordingsController {
-  constructor(private readonly recordingsService: RecordingsService) {}
+  constructor(
+    private readonly recordingsService: RecordingsService,
+    private readonly audio: RecordingAudioService,
+  ) {}
 
   @Get()
   @ApiOperation({
@@ -138,6 +143,26 @@ export class RecordingsController {
     @Param('id', new ParseUUIDPipe()) id: string,
   ): Promise<RecordingDto> {
     return this.recordingsService.getOne(user.id, id);
+  }
+
+  @Get(':id/audio-tracks')
+  @ApiOperation({
+    summary: 'Аудиодорожки микрофонов записи',
+    description:
+      'Те же права, что и у самой записи. Дорожки не включают звук демонстрации экрана. ' +
+      'Время начала и длительность берутся из метаданных Egress и могут отличаться от общего MP4.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid', description: 'id записи' })
+  @ApiOkResponse({ type: RecordingAudioTrackListDto })
+  @ApiNotFoundResponse({ description: NOT_FOUND })
+  @ApiUnauthorizedResponse({ description: UNAUTHORIZED })
+  async audioTracks(
+    @CurrentUser() user: AuthUser,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ): Promise<RecordingAudioTrackListDto> {
+    await this.recordingsService.getOne(user.id, id);
+
+    return this.audio.list(id);
   }
 
   @Patch(':id')

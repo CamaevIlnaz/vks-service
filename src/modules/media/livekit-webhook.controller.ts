@@ -29,7 +29,7 @@ export class LivekitWebhookController {
   @ApiOperation({
     summary: 'Webhook LiveKit Server',
     description:
-      'Принимает participant_joined, participant_left, participant_connection_aborted, room_finished, egress_started, egress_updated и egress_ended. Тело читается как есть и проверяется подписью LiveKit. Событие участника не создаёт конференцию и не закрывает WebSocket. Событие Egress обновляет уже созданную запись и безопасно при повторной доставке.',
+      'Принимает participant_joined, participant_left, participant_connection_aborted, track_published, track_unpublished, room_finished, egress_started, egress_updated и egress_ended. Тело читается как есть и проверяется подписью LiveKit. Событие участника не создаёт конференцию и не закрывает WebSocket. События треков и Egress обновляют уже созданную запись и её аудиодорожки. Повторная доставка безопасна.',
   })
   @ApiOkResponse({
     schema: {

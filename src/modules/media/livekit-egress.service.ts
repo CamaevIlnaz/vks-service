@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { AudioChannel, AudioConfig, AudioRoute } from '@livekit/protocol';
 import {
+  DirectFileOutput,
   EgressClient,
   EgressInfo,
   EgressStatus,
@@ -8,6 +10,7 @@ import {
   EncodedFileType,
   EncodingOptionsPreset,
   FileOutput,
+  MediaSource,
   Output,
   ServerError,
   StartEgressRequest,
@@ -26,6 +29,8 @@ import {
 const EGRESS_TIMEOUT_SECONDS = 15;
 const RECORDING_FILE =
   /(?:^|\/)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.mp4$/i;
+const AUDIO_FILE =
+  /(?:^|\/)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/audio\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-([A-Za-z0-9_]{1,64})\.ogg$/i;
 
 export type LiveKitEgressPhase =
   | 'starting'
@@ -37,15 +42,25 @@ export type LiveKitEgressPhase =
   | 'limit';
 
 /** Состояние Egress без путей, которые пришли от сервера: id записи берётся только из нашего имени файла. */
+export interface AudioEgressFile {
+  recordingId: string;
+  sessionId: string;
+  trackId: string;
+}
+
 export interface LiveKitEgressState {
   egressId: string;
   roomName: string;
   recordingId: string | null;
+  /** Заполнен только у отдельной аудиодорожки. У общего MP4 остаётся пустым. */
+  audioFile?: AudioEgressFile | null;
   status: LiveKitEgressPhase;
   error: string | null;
   startedAt: Date | null;
   endedAt: Date | null;
   durationSeconds: number | null;
+  /** Дробные секунды из метаданных Egress. Нужны для выравнивания аудио относительно MP4. */
+  durationSecondsExact?: number | null;
 }
 
 export class LiveKitEgressError extends Error {
@@ -175,6 +190,90 @@ export class LiveKitEgressService {
     }
   }
 
+  /**
+   * Пишет один микрофон в OGG без перекодирования.
+   * `EncodingOptionsPreset.PASSTHROUGH` нет в установленном `@livekit/protocol` 1.46.6,
+   * поэтому используется `startTrackEgress`. Если пресет появится в SDK, сначала пробуется `startEgress`.
+   */
+  async startAudioTrack(
+    roomName: string,
+    recordingId: string,
+    sessionId: string,
+    trackId: string,
+  ): Promise<LiveKitEgressState> {
+    if (
+      !UUID_PATTERN.test(roomName) ||
+      !UUID_PATTERN.test(recordingId) ||
+      !UUID_PATTERN.test(sessionId) ||
+      !/^[A-Za-z0-9_]{1,64}$/.test(trackId)
+    ) {
+      throw new LiveKitEgressError('Некорректный аудиотрек', false, false);
+    }
+
+    const filepath = `${this.outputDir}/${recordingId}/audio/${sessionId}-${trackId}.ogg`;
+    const passthrough = (
+      EncodingOptionsPreset as unknown as Record<string, number | undefined>
+    ).PASSTHROUGH;
+
+    if (passthrough !== undefined) {
+      try {
+        const info = await this.client.startEgress(
+          new StartEgressRequest({
+            roomName,
+            source: {
+              case: 'media',
+              value: new MediaSource({
+                audio: new AudioConfig({
+                  captureAll: false,
+                  routes: [
+                    new AudioRoute({
+                      match: { case: 'trackId', value: trackId },
+                      channel: AudioChannel.BOTH,
+                    }),
+                  ],
+                }),
+              }),
+            },
+            encoding: { case: 'preset', value: passthrough },
+            outputs: [
+              new Output({
+                config: {
+                  case: 'file',
+                  value: new FileOutput({
+                    filepath,
+                    disableManifest: true,
+                  }),
+                },
+              }),
+            ],
+          }),
+        );
+
+        return toEgressState(info);
+      } catch (error) {
+        if (!isUnimplemented(error)) {
+          throw this.wrap(error);
+        }
+
+        this.logger.warn(
+          'LiveKit не поддерживает passthrough StartEgress, используется StartTrackEgress',
+        );
+      }
+    }
+
+    try {
+      const info = await this.client.startTrackEgress(
+        roomName,
+        new DirectFileOutput({ filepath, disableManifest: true }),
+        trackId,
+      );
+
+      return toEgressState(info);
+    } catch (error) {
+      throw this.wrap(error);
+    }
+  }
+
   async stop(egressId: string): Promise<LiveKitEgressState> {
     try {
       return toEgressState(await this.client.stopEgress(egressId));
@@ -215,25 +314,33 @@ export function toEgressState(
   info: EgressInfo,
   knownRecordingId?: string,
 ): LiveKitEgressState {
+  const paths = collectPaths(info);
   const recordingId =
     knownRecordingId ??
-    collectPaths(info)
-      .map(recordingIdFromPath)
-      .find((id): id is string => id !== null) ??
+    paths.map(recordingIdFromPath).find((id): id is string => id !== null) ??
     null;
+  const audioFile =
+    paths
+      .map(audioFileFromPath)
+      .find((file): file is AudioEgressFile => file !== null) ?? null;
   const file = info.fileResults?.[0];
+  const durationNanos = file?.duration;
 
   return {
     egressId: info.egressId,
     roomName: info.roomName,
-    recordingId,
+    recordingId: audioFile ? null : recordingId,
+    audioFile,
     status: phaseOf(info.status),
     error: diagnostic(info.error, info.details),
     startedAt: dateFromNanos(info.startedAt) ?? dateFromNanos(file?.startedAt),
     endedAt: dateFromNanos(info.endedAt) ?? dateFromNanos(file?.endedAt),
     durationSeconds:
-      secondsFromNanos(file?.duration) ??
+      secondsFromNanos(durationNanos) ??
       secondsBetween(info.startedAt, info.endedAt),
+    durationSecondsExact:
+      secondsExact(durationNanos) ??
+      secondsExactBetween(info.startedAt, info.endedAt),
   };
 }
 
@@ -279,6 +386,12 @@ function collectPaths(info: EgressInfo): string[] {
     }
   }
 
+  if (request?.case === 'track' && request.value.output.case === 'file') {
+    if (request.value.output.value.filepath) {
+      paths.push(request.value.output.value.filepath);
+    }
+  }
+
   if (request?.case === 'roomComposite') {
     if (
       request.value.output.case === 'file' &&
@@ -299,6 +412,20 @@ function collectPaths(info: EgressInfo): string[] {
 
 function recordingIdFromPath(value: string): string | null {
   return RECORDING_FILE.exec(value.replaceAll('\\', '/'))?.[1] ?? null;
+}
+
+function audioFileFromPath(value: string): AudioEgressFile | null {
+  const match = AUDIO_FILE.exec(value.replaceAll('\\', '/'));
+
+  if (!match) {
+    return null;
+  }
+
+  return {
+    recordingId: match[1],
+    sessionId: match[2],
+    trackId: match[3],
+  };
 }
 
 function diagnostic(
@@ -331,6 +458,40 @@ function dateFromNanos(value: bigint | undefined): Date | null {
   const date = new Date(ms);
 
   return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function secondsExact(value: bigint | undefined): number | null {
+  if (value === undefined || value <= 0n) {
+    return null;
+  }
+
+  const seconds = Number(value) / 1_000_000_000;
+
+  if (
+    !Number.isFinite(seconds) ||
+    seconds < 0 ||
+    seconds > RECORDING_DURATION_MAX_SECONDS
+  ) {
+    return null;
+  }
+
+  return seconds;
+}
+
+function secondsExactBetween(
+  startedAt: bigint | undefined,
+  endedAt: bigint | undefined,
+): number | null {
+  if (
+    startedAt === undefined ||
+    endedAt === undefined ||
+    endedAt <= startedAt ||
+    startedAt <= 0n
+  ) {
+    return null;
+  }
+
+  return secondsExact(endedAt - startedAt);
 }
 
 function secondsFromNanos(value: bigint | undefined): number | null {
