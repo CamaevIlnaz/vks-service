@@ -206,6 +206,29 @@ export class StorageService {
     return { kind: 'ready', fileSize: BigInt(info.size) };
   }
 
+  /**
+   * Относительный ключ, который можно отдать worker.
+   * Абсолютный путь и ключ вне шаблона OGG сюда не проходят.
+   */
+  acceptedAudioKey(storageKey: string): string | null {
+    if (
+      !storageKey ||
+      storageKey.includes('\\') ||
+      storageKey.includes('\0') ||
+      !AUDIO_KEY.test(storageKey)
+    ) {
+      return null;
+    }
+
+    const filePath = path.resolve(this.egressRoot, storageKey);
+
+    if (!this.inside(this.egressRoot, filePath)) {
+      return null;
+    }
+
+    return storageKey;
+  }
+
   /** Удаляет готовый файл и незавершённый кусок этой записи. Чужие ключи не принимает. */
   async remove(recordingId: string): Promise<void> {
     if (!UUID_PATTERN.test(recordingId)) {

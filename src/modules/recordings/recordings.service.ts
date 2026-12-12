@@ -653,6 +653,18 @@ export class RecordingsService {
     }
   }
 
+  assertCanView(userId: number, id: string): Promise<RecordingView> {
+    return this.requireVisible(userId, id);
+  }
+
+  assertCanManage(
+    userId: number,
+    id: string,
+    message: string,
+  ): Promise<RecordingView> {
+    return this.requireManager(userId, id, message);
+  }
+
   private async requireVisible(
     userId: number,
     id: string,

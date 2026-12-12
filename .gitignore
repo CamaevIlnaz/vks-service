@@ -9,3 +9,6 @@ src/generated
 !/uploads/.gitkeep
 /storage
 /.idea
+__pycache__/
+.pytest_cache/
+*.pyc

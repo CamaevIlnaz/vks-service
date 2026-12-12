@@ -17,7 +17,7 @@ import {
   type ParticipantInfo,
 } from 'livekit-server-sdk';
 import { io, type Socket } from 'socket.io-client';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AppModule } from '../src/app.module.js';
 import { setupApp } from '../src/app.setup.js';
 import {
@@ -33,7 +33,19 @@ import {
 } from '../src/modules/media/livekit-egress.service.js';
 import { EgressRecordingsService } from '../src/modules/recordings/egress-recordings.service.js';
 import { RecordingAudioService } from '../src/modules/recordings/recording-audio.service.js';
+import { RecordingTranscriptionService } from '../src/modules/recordings/recording-transcription.service.js';
 import { RecordingsService } from '../src/modules/recordings/recordings.service.js';
+import {
+  isActiveJobState,
+  isFinalAttempt,
+} from '../src/modules/recordings/transcription-job.js';
+import type { TranscriptionProgress } from '../src/modules/recordings/transcription-job.js';
+import {
+  errorForStatus,
+  parseWorkerTranscript,
+  TranscriptionWorkerClient,
+  TranscriptionWorkerError,
+} from '../src/modules/recordings/transcription-worker.client.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 
 const EMAIL_DOMAIN = 'e2e-recordings.vks.test';
@@ -1873,5 +1885,510 @@ describe('аудиодорожки микрофонов', () => {
     } finally {
       vi.mocked(livekit.listParticipants).mockResolvedValue([]);
     }
+  });
+});
+
+describe('транскрипция аудиодорожек', () => {
+  const workerSpies: Array<{ mockRestore: () => void }> = [];
+
+  afterEach(() => {
+    for (const spy of workerSpies.splice(0)) {
+      spy.mockRestore();
+    }
+  });
+
+  function oggHeader(): Buffer {
+    const buffer = Buffer.alloc(32);
+    buffer.write('OggS', 0, 'ascii');
+    return buffer;
+  }
+
+  function jobFor(recordingId: string): TranscriptionProgress {
+    const data = {
+      recordingId,
+      replace: true,
+      prepared: false,
+      doneTrackIds: [] as string[],
+      failedTrackIds: [] as string[],
+    };
+
+    return {
+      data,
+      async updateData(next) {
+        data.replace = next.replace;
+        data.prepared = next.prepared;
+        data.doneTrackIds = [...next.doneTrackIds];
+        data.failedTrackIds = [...next.failedTrackIds];
+      },
+    };
+  }
+
+  function mockWorker(
+    impl: (storageKey: string) => Promise<{
+      segments: Array<{
+        startTime: number;
+        endTime: number;
+        text: string;
+        words: Array<{
+          text: string;
+          startTime: number;
+          endTime: number;
+        }> | null;
+      }>;
+      durationMs: number;
+      processingMs: number;
+      speech: boolean;
+    }>,
+  ) {
+    const spy = vi
+      .spyOn(app.get(TranscriptionWorkerClient), 'transcribe')
+      .mockImplementation(impl);
+    workerSpies.push(spy);
+    return spy;
+  }
+
+  async function seedTrack(input: {
+    recordingId: string;
+    participantId: string;
+    sessionId: string;
+    trackId: string;
+    startedAt: string;
+    bytes?: Buffer;
+  }) {
+    const storageKey = `${input.recordingId}/audio/${input.sessionId}-${input.trackId}.ogg`;
+
+    if (input.bytes) {
+      const filePath = path.join(recordingsDir, storageKey);
+      await mkdir(path.dirname(filePath), { recursive: true });
+      await writeFile(filePath, input.bytes);
+    }
+
+    return prisma.recordingAudioTrack.create({
+      data: {
+        recordingId: input.recordingId,
+        participantId: input.participantId,
+        sessionId: input.sessionId,
+        trackId: input.trackId,
+        storageKey,
+        status: 'READY',
+        startedAt: new Date(input.startedAt),
+        fileSize: BigInt(input.bytes?.length ?? 0),
+        duration: 4.5,
+      },
+    });
+  }
+
+  it('разбирает ответ worker и состояния очереди', () => {
+    expect(
+      parseWorkerTranscript({
+        segments: [
+          {
+            startTime: 1200,
+            endTime: 4500,
+            text: ' Давайте  обсудим ',
+            words: [{ text: 'Давайте', startTime: 1200, endTime: 1800 }],
+          },
+          { startTime: 10, endTime: 1, text: 'битый' },
+        ],
+        durationMs: 4500,
+        processingMs: 20,
+      }).segments,
+    ).toEqual([
+      {
+        startTime: 1200,
+        endTime: 4500,
+        text: 'Давайте обсудим',
+        words: [{ text: 'Давайте', startTime: 1200, endTime: 1800 }],
+      },
+    ]);
+    expect(errorForStatus(429, 'занят').retryable).toBe(true);
+    expect(errorForStatus(422, 'Не удалось декодировать аудио').retryable).toBe(
+      false,
+    );
+    expect(errorForStatus(500, 'boom').retryable).toBe(true);
+    expect(isActiveJobState('active')).toBe(true);
+    expect(isActiveJobState('completed')).toBe(false);
+    expect(isFinalAttempt(5, 5)).toBe(true);
+    expect(isFinalAttempt(4, 5)).toBe(false);
+  });
+
+  it('завершает запись без готовых дорожек и не зовёт распознавание', async () => {
+    const owner = await createUser('Ильназ');
+    const room = await createRoom(owner);
+    const recording = await createRecording(owner, room.id, {
+      title: 'Пустая',
+    });
+    const spy = mockWorker(async () => {
+      throw new Error('worker не должен вызываться');
+    });
+
+    expect(
+      (await api('POST', `/recordings/${recording.id}/transcribe`)).statusCode,
+    ).toBe(401);
+    const started = await api(
+      'POST',
+      `/recordings/${recording.id}/transcribe`,
+      {
+        headers: owner.auth,
+      },
+    );
+
+    expect(started.statusCode, started.body).toBe(202);
+    expect(started.json()).toMatchObject({
+      status: 'COMPLETED',
+      errorMessage: null,
+    });
+    expect(spy).not.toHaveBeenCalled();
+
+    const transcript = await api(
+      'GET',
+      `/recordings/${recording.id}/transcript`,
+      {
+        headers: owner.auth,
+      },
+    );
+    expect(transcript.statusCode, transcript.body).toBe(200);
+    expect(transcript.json()).toEqual({ status: 'COMPLETED', segments: [] });
+    expect(
+      (
+        await api('GET', `/recordings/${randomUUID()}/transcription-status`, {
+          headers: owner.auth,
+        })
+      ).statusCode,
+    ).toBe(404);
+  });
+
+  it('сохраняет реплики участников и не плодит дубли при повторе', async () => {
+    const owner = await createUser('Ильназ');
+    const guest = await createUser('Марат');
+    const stranger = await createUser('Чужой');
+    const call = await openCall(owner);
+    const guestJoin = await joinConference(
+      await connect(guest),
+      call.room.slug,
+    );
+    const recording = await createRecording(owner, call.room.id, {
+      title: 'Два микрофона',
+    });
+    const ilnaz = await seedTrack({
+      recordingId: recording.id,
+      participantId: call.participantId,
+      sessionId: call.sessionId,
+      trackId: 'TR_ilnaz',
+      startedAt: '2026-12-12T10:00:00.000Z',
+      bytes: oggHeader(),
+    });
+    const marat = await seedTrack({
+      recordingId: recording.id,
+      participantId: guestJoin.participantId,
+      sessionId: guestJoin.sessionId,
+      trackId: 'TR_marat',
+      startedAt: '2026-12-12T10:00:02.000Z',
+      bytes: oggHeader(),
+    });
+    const calls: string[] = [];
+    mockWorker(async (storageKey) => {
+      calls.push(storageKey);
+      const own = storageKey.endsWith('-TR_ilnaz.ogg');
+
+      return {
+        segments: [
+          {
+            startTime: own ? 1200 : 300,
+            endTime: own ? 4500 : 2100,
+            text: own ? 'Давайте обсудим архитектуру' : 'Согласен',
+            words: [
+              {
+                text: own ? 'Давайте' : 'Согласен',
+                startTime: own ? 1200 : 300,
+                endTime: own ? 1800 : 900,
+              },
+            ],
+          },
+        ],
+        durationMs: 4500,
+        processingMs: 25,
+        speech: true,
+      };
+    });
+    const service = app.get(RecordingTranscriptionService);
+    const job = jobFor(recording.id);
+
+    expect(
+      (
+        await api('GET', `/recordings/${recording.id}/transcript`, {
+          headers: owner.auth,
+        })
+      ).statusCode,
+    ).toBe(404);
+
+    const started = await api(
+      'POST',
+      `/recordings/${recording.id}/transcribe`,
+      {
+        headers: owner.auth,
+      },
+    );
+    expect(started.statusCode, started.body).toBe(202);
+    expect(started.json()).toMatchObject({ status: 'PENDING' });
+    expect(calls).toEqual([]);
+
+    await service.run(job);
+
+    const transcript = await api(
+      'GET',
+      `/recordings/${recording.id}/transcript`,
+      {
+        headers: owner.auth,
+      },
+    );
+    expect(transcript.statusCode, transcript.body).toBe(200);
+    expect(transcript.json()).toEqual({
+      status: 'COMPLETED',
+      segments: [
+        {
+          participantId: call.participantId,
+          participantName: 'Ильназ',
+          audioTrackId: ilnaz.id,
+          startTime: 1200,
+          endTime: 4500,
+          text: 'Давайте обсудим архитектуру',
+          words: [{ text: 'Давайте', startTime: 1200, endTime: 1800 }],
+        },
+        {
+          participantId: guestJoin.participantId,
+          participantName: 'Марат',
+          audioTrackId: marat.id,
+          startTime: 300,
+          endTime: 2100,
+          text: 'Согласен',
+          words: [{ text: 'Согласен', startTime: 300, endTime: 900 }],
+        },
+      ],
+    });
+    expect(calls).toEqual([ilnaz.storageKey, marat.storageKey]);
+    expect(ilnaz.storageKey.includes('..')).toBe(false);
+    expect(path.isAbsolute(calls[0])).toBe(false);
+
+    await service.run(job);
+    expect(calls).toEqual([ilnaz.storageKey, marat.storageKey]);
+    expect(
+      await prisma.recordingTranscriptSegment.count({
+        where: { recordingId: recording.id },
+      }),
+    ).toBe(2);
+
+    const restarted = await api(
+      'POST',
+      `/recordings/${recording.id}/transcribe`,
+      { headers: owner.auth },
+    );
+    expect(restarted.statusCode, restarted.body).toBe(202);
+    expect(restarted.json()).toMatchObject({ status: 'PENDING' });
+    await service.run(jobFor(recording.id));
+    expect(calls).toHaveLength(4);
+    expect(
+      await prisma.recordingTranscriptSegment.count({
+        where: { recordingId: recording.id },
+      }),
+    ).toBe(2);
+
+    const shared = await api('POST', `/recordings/${recording.id}/shares`, {
+      headers: owner.auth,
+      payload: { userId: guest.id },
+    });
+    expect(shared.statusCode, shared.body).toBe(201);
+    expect(
+      (
+        await api('GET', `/recordings/${recording.id}/transcript`, {
+          headers: guest.auth,
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await api('POST', `/recordings/${recording.id}/transcribe`, {
+          headers: guest.auth,
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await api('GET', `/recordings/${recording.id}/transcription-status`, {
+          headers: stranger.auth,
+        })
+      ).statusCode,
+    ).toBe(404);
+  });
+
+  it('считает файл без речи успешным пустым результатом', async () => {
+    const owner = await createUser('Тишина');
+    const call = await openCall(owner);
+    const recording = await createRecording(owner, call.room.id, {
+      title: 'Без речи',
+    });
+    await seedTrack({
+      recordingId: recording.id,
+      participantId: call.participantId,
+      sessionId: call.sessionId,
+      trackId: 'TR_quiet',
+      startedAt: '2026-12-12T10:00:00.000Z',
+      bytes: oggHeader(),
+    });
+    mockWorker(async () => ({
+      segments: [],
+      durationMs: 30000,
+      processingMs: 8,
+      speech: false,
+    }));
+
+    await api('POST', `/recordings/${recording.id}/transcribe`, {
+      headers: owner.auth,
+    });
+    await app.get(RecordingTranscriptionService).run(jobFor(recording.id));
+
+    const transcript = await api(
+      'GET',
+      `/recordings/${recording.id}/transcript`,
+      {
+        headers: owner.auth,
+      },
+    );
+    expect(transcript.json()).toEqual({ status: 'COMPLETED', segments: [] });
+  });
+
+  it('повторяет временную ошибку и не распознаёт готовую дорожку заново', async () => {
+    const owner = await createUser('Повтор');
+    const other = await createUser('Второй');
+    const call = await openCall(owner);
+    const otherJoin = await joinConference(
+      await connect(other),
+      call.room.slug,
+    );
+    const recording = await createRecording(owner, call.room.id, {
+      title: 'С обрывом',
+    });
+    const first = await seedTrack({
+      recordingId: recording.id,
+      participantId: call.participantId,
+      sessionId: call.sessionId,
+      trackId: 'TR_first',
+      startedAt: '2026-12-12T10:00:00.000Z',
+      bytes: oggHeader(),
+    });
+    const second = await seedTrack({
+      recordingId: recording.id,
+      participantId: otherJoin.participantId,
+      sessionId: otherJoin.sessionId,
+      trackId: 'TR_second',
+      startedAt: '2026-12-12T10:00:01.000Z',
+      bytes: oggHeader(),
+    });
+    const calls: string[] = [];
+    mockWorker(async (storageKey) => {
+      calls.push(storageKey);
+
+      if (storageKey.endsWith('-TR_second.ogg')) {
+        throw new TranscriptionWorkerError('worker down', true);
+      }
+
+      return {
+        segments: [
+          {
+            startTime: 0,
+            endTime: 1000,
+            text: 'Первая реплика',
+            words: null,
+          },
+        ],
+        durationMs: 1000,
+        processingMs: 5,
+        speech: true,
+      };
+    });
+    const service = app.get(RecordingTranscriptionService);
+    await api('POST', `/recordings/${recording.id}/transcribe`, {
+      headers: owner.auth,
+    });
+    const job = jobFor(recording.id);
+
+    await expect(service.run(job)).rejects.toThrow('worker down');
+    expect(calls).toEqual([first.storageKey, second.storageKey]);
+    expect(
+      await prisma.recordingTranscription.findUnique({
+        where: { recordingId: recording.id },
+      }),
+    ).toMatchObject({ status: 'PROCESSING' });
+    expect(
+      await prisma.recordingTranscriptSegment.count({
+        where: { recordingId: recording.id },
+      }),
+    ).toBe(1);
+
+    await expect(service.run(job)).rejects.toThrow('worker down');
+    expect(calls).toEqual([
+      first.storageKey,
+      second.storageKey,
+      second.storageKey,
+    ]);
+    expect(
+      await prisma.recordingTranscriptSegment.count({
+        where: { recordingId: recording.id },
+      }),
+    ).toBe(1);
+  });
+
+  it('не читает отсутствующий или повреждённый файл через worker', async () => {
+    const owner = await createUser('Битый');
+    const call = await openCall(owner);
+    const recording = await createRecording(owner, call.room.id, {
+      title: 'Битый файл',
+    });
+    await seedTrack({
+      recordingId: recording.id,
+      participantId: call.participantId,
+      sessionId: call.sessionId,
+      trackId: 'TR_bad',
+      startedAt: '2026-12-12T10:00:00.000Z',
+      bytes: Buffer.from('XXXX'),
+    });
+    const spy = mockWorker(async () => {
+      throw new Error('worker не должен вызываться');
+    });
+    const service = app.get(RecordingTranscriptionService);
+
+    await api('POST', `/recordings/${recording.id}/transcribe`, {
+      headers: owner.auth,
+    });
+    await service.run(jobFor(recording.id));
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(
+      await prisma.recordingTranscription.findUnique({
+        where: { recordingId: recording.id },
+      }),
+    ).toMatchObject({ status: 'FAILED' });
+
+    const missing = await createRecording(owner, call.room.id, {
+      title: 'Файл ещё не лежит',
+    });
+    await seedTrack({
+      recordingId: missing.id,
+      participantId: call.participantId,
+      sessionId: call.sessionId,
+      trackId: 'TR_late',
+      startedAt: '2026-12-12T10:00:00.000Z',
+    });
+    await api('POST', `/recordings/${missing.id}/transcribe`, {
+      headers: owner.auth,
+    });
+    await expect(service.run(jobFor(missing.id))).rejects.toBeInstanceOf(
+      TranscriptionWorkerError,
+    );
+    expect(
+      await prisma.recordingTranscription.findUnique({
+        where: { recordingId: missing.id },
+      }),
+    ).toMatchObject({ status: 'PROCESSING' });
   });
 });

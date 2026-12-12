@@ -7,6 +7,7 @@ import { collaborationConfig } from './config/collaboration.config.js';
 import { livekitConfig } from './config/livekit.config.js';
 import { mailConfig } from './config/mail.config.js';
 import { recordingsConfig } from './config/recordings.config.js';
+import { transcriptionConfig } from './config/transcription.config.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { ConferencesModule } from './modules/conferences/conferences.module.js';
 import { DocumentsModule } from './modules/documents/documents.module.js';
@@ -28,6 +29,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
         collaborationConfig,
         mailConfig,
         recordingsConfig,
+        transcriptionConfig,
       ],
     }),
     ScheduleModule.forRoot(),

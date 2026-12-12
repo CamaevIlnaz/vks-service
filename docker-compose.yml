@@ -21,6 +21,66 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    container_name: vks-redis
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${REDIS_PORT:-6379}:6379'
+    command: ['redis-server', '--appendonly', 'yes']
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Внутренний API: с хоста доступен только на 127.0.0.1, из интернета порт не публикуется.
+  # Контейнеры этой compose-сети ходят на http://transcription:8090.
+  # Локально TRANSCRIPTION_RECORDINGS_DIR=./storage/recordings.
+  # На VDS укажите каталог записей этого сервера, без пути внутри образа.
+  transcription:
+    build:
+      context: ./transcription-worker
+    container_name: vks-transcription
+    restart: unless-stopped
+    init: true
+    environment:
+      GIGAAM_MODEL: ${GIGAAM_MODEL:-v4_rnnt}
+      GIGAAM_DEVICE: ${GIGAAM_DEVICE:-cpu}
+      GIGAAM_CPU_THREADS: ${GIGAAM_CPU_THREADS:-2}
+      GIGAAM_FR_BATCH_SIZE: ${GIGAAM_FR_BATCH_SIZE:-1}
+      GIGAAM_MAX_DURATION_SECONDS: ${GIGAAM_MAX_DURATION_SECONDS:-21600}
+      GIGAAM_DOWNLOAD_ROOT: /var/cache/gigaam/models
+      RECORDINGS_DIR: /recordings
+      TRANSCRIPTION_WORKER_TOKEN: ${TRANSCRIPTION_WORKER_TOKEN:-}
+      HOME: /var/cache/gigaam
+    ports:
+      - '127.0.0.1:${TRANSCRIPTION_PORT:-8090}:8090'
+    volumes:
+      - ${TRANSCRIPTION_RECORDINGS_DIR:-./storage/recordings}:/recordings:ro
+      - gigaam_cache:/var/cache/gigaam
+    shm_size: 1gb
+    mem_limit: ${TRANSCRIPTION_MEMORY:-6g}
+    cpus: ${TRANSCRIPTION_CPUS:-2}
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'python',
+          '-c',
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health')",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 20
+      start_period: 900s
+
 volumes:
   postgres_data:
     name: vks-postgres-data
+  redis_data:
+    name: vks-redis-data
+  gigaam_cache:
+    name: vks-gigaam-cache

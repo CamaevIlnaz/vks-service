@@ -75,6 +75,13 @@ enum RecordingAudioStatus {
   FAILED
 }
 
+enum RecordingTranscriptionStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
 model User {
   id              Int        @id @default(autoincrement())
   email           String     @unique
@@ -210,9 +217,10 @@ model ConferenceParticipant {
 
   conference  Conference                     @relation(fields: [conferenceId], references: [id], onDelete: Restrict)
   user        User?                          @relation(fields: [userId], references: [id], onDelete: Restrict)
-  sessions    ConferenceParticipantSession[]
-  messages    ConferenceMessage[]
-  audioTracks RecordingAudioTrack[]
+  sessions           ConferenceParticipantSession[]
+  messages           ConferenceMessage[]
+  audioTracks        RecordingAudioTrack[]
+  transcriptSegments RecordingTranscriptSegment[]
 
   @@unique([conferenceId, userId], map: "ConferenceParticipant_conferenceId_userId_key", where: { userId: { not: null } })
   @@unique([conferenceId, guestId], map: "ConferenceParticipant_conferenceId_guestId_key", where: { guestId: { not: null } })
@@ -361,10 +369,12 @@ model RoomRecording {
   completedAt     DateTime?
   deletedAt       DateTime?
 
-  room        Room                  @relation(fields: [roomId], references: [id], onDelete: Restrict)
-  createdBy   User                  @relation(fields: [createdById], references: [id], onDelete: Restrict)
-  shares      RecordingShare[]
-  audioTracks RecordingAudioTrack[]
+  room               Room                         @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  createdBy          User                         @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  shares             RecordingShare[]
+  audioTracks        RecordingAudioTrack[]
+  transcription      RecordingTranscription?
+  transcriptSegments RecordingTranscriptSegment[]
 
   @@unique([roomId], map: "room_recordings_one_live_egress_idx", where: raw("((\"deletedAt\" IS NULL) AND (source = 'LIVEKIT_EGRESS'::\"RecordingSource\") AND (status = ANY (ARRAY['STARTING'::\"RecordingStatus\", 'RECORDING'::\"RecordingStatus\", 'STOPPING'::\"RecordingStatus\", 'PROCESSING'::\"RecordingStatus\"])))"))
   @@index([roomId, deletedAt, createdAt])
@@ -395,15 +405,56 @@ model RecordingAudioTrack {
   createdAt     DateTime             @default(now())
   updatedAt     DateTime             @updatedAt
 
-  recording   RoomRecording                @relation(fields: [recordingId], references: [id], onDelete: Cascade)
-  participant ConferenceParticipant        @relation(fields: [participantId], references: [id], onDelete: Restrict)
-  session     ConferenceParticipantSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  recording          RoomRecording                @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+  participant        ConferenceParticipant        @relation(fields: [participantId], references: [id], onDelete: Restrict)
+  session            ConferenceParticipantSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  transcriptSegments RecordingTranscriptSegment[]
 
   @@unique([recordingId, trackId])
   @@index([recordingId, status])
   @@index([sessionId])
   @@index([participantId])
   @@map("recording_audio_tracks")
+}
+
+/// Одна задача транскрипции на запись. Повторный запуск обновляет эту строку.
+model RecordingTranscription {
+  id           String                       @id @default(uuid()) @db.Uuid
+  recordingId  String                       @unique @db.Uuid
+  status       RecordingTranscriptionStatus @default(PENDING)
+  errorMessage String?                      @db.VarChar(500)
+  createdAt    DateTime                     @default(now())
+  updatedAt    DateTime                     @updatedAt
+  completedAt  DateTime?
+
+  recording RoomRecording @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@map("recording_transcriptions")
+}
+
+/// Фрагмент речи одной аудиодорожки.
+/// startTime и endTime — миллисекунды от начала этого файла, не общего MP4.
+/// Повторная обработка дорожки сначала удаляет её сегменты, поэтому дублей не остаётся.
+model RecordingTranscriptSegment {
+  id            String  @id @default(uuid()) @db.Uuid
+  recordingId   String  @db.Uuid
+  audioTrackId  String  @db.Uuid
+  participantId String  @db.Uuid
+  startTime     Int
+  endTime       Int
+  text          String
+  /// Метки слов: [{ "text", "startTime", "endTime" }] в миллисекундах. Пусто, если модель их не дала.
+  words         Json?
+
+  recording   RoomRecording         @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+  audioTrack  RecordingAudioTrack   @relation(fields: [audioTrackId], references: [id], onDelete: Cascade)
+  participant ConferenceParticipant @relation(fields: [participantId], references: [id], onDelete: Restrict)
+
+  @@index([recordingId, startTime])
+  @@index([audioTrackId])
+  @@index([participantId])
+  @@map("recording_transcript_segments")
 }
 
 /// Персональный доступ к записи. Не даёт права войти в комнату.

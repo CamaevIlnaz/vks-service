@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { EgressRecordingsService } from './egress-recordings.service.js';
+import { RecordingTranscriptionService } from './recording-transcription.service.js';
 import { RecordingsService } from './recordings.service.js';
 
 @Injectable()
@@ -9,9 +10,12 @@ export class RecordingsScheduler {
   private cleaning = false;
   private reconciling = false;
 
+  private restoring = false;
+
   constructor(
     private readonly recordingsService: RecordingsService,
     private readonly egressRecordings: EgressRecordingsService,
+    private readonly transcription: RecordingTranscriptionService,
   ) {}
 
   /** Подбирает загрузки, которые оборвались вместе с процессом, и файлы удалённых записей. */
@@ -49,6 +53,25 @@ export class RecordingsScheduler {
       this.logger.error(`Ошибка сверки записей Egress: ${message}`);
     } finally {
       this.reconciling = false;
+    }
+  }
+
+  /** Возвращает в очередь транскрипции, которые остались незавершёнными после рестарта. */
+  @Cron(CronExpression.EVERY_MINUTE)
+  async recoverTranscriptions(): Promise<void> {
+    if (process.env.VITEST || this.restoring) {
+      return;
+    }
+
+    this.restoring = true;
+
+    try {
+      await this.transcription.recover();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.error(`Ошибка восстановления транскрипции: ${message}`);
+    } finally {
+      this.restoring = false;
     }
   }
 }

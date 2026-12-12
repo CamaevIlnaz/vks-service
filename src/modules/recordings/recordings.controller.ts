@@ -17,6 +17,7 @@ import {
   Res,
 } from '@nestjs/common';
 import {
+  ApiAcceptedResponse,
   ApiBadRequestResponse,
   ApiBearerAuth,
   ApiBody,
@@ -49,12 +50,17 @@ import {
   RecordingShareListDto,
 } from './dto/recording-share.dto.js';
 import { RecordingAudioTrackListDto } from './dto/recording-audio-track.dto.js';
+import {
+  RecordingTranscriptDto,
+  RecordingTranscriptionStatusDto,
+} from './dto/recording-transcript.dto.js';
 import { RecordingDto, RecordingListDto } from './dto/recording.dto.js';
 import { UpdateRecordingDto } from './dto/update-recording.dto.js';
 import { UploadRecordingQueryDto } from './dto/upload-recording-query.dto.js';
 import { oneHeader, parseContentLength } from './recording-file.js';
 import { requestStream } from './recording-upload.js';
 import { RecordingAudioService } from './recording-audio.service.js';
+import { RecordingTranscriptionService } from './recording-transcription.service.js';
 import { RecordingsService } from './recordings.service.js';
 
 const UNAUTHORIZED = 'Нет или недействителен access token';
@@ -69,6 +75,7 @@ export class RecordingsController {
   constructor(
     private readonly recordingsService: RecordingsService,
     private readonly audio: RecordingAudioService,
+    private readonly transcription: RecordingTranscriptionService,
   ) {}
 
   @Get()
@@ -163,6 +170,69 @@ export class RecordingsController {
     await this.recordingsService.getOne(user.id, id);
 
     return this.audio.list(id);
+  }
+
+  @Post(':id/transcribe')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({
+    summary: 'Запустить транскрипцию аудиодорожек',
+    description:
+      'Создатель записи или владелец комнаты. В очередь попадают дорожки со статусом READY. ' +
+      'Распознавание выполняет отдельный сервис, этот запрос его не ждёт. ' +
+      'Повторный вызов, пока задача ждёт или выполняется, не создаёт вторую. ' +
+      'Если готовых дорожек нет, задача сразу завершается без сегментов.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid', description: 'id записи' })
+  @ApiAcceptedResponse({ type: RecordingTranscriptionStatusDto })
+  @ApiForbiddenResponse({
+    description:
+      'Запустить транскрипцию может только создатель записи или владелец комнаты',
+  })
+  @ApiNotFoundResponse({ description: NOT_FOUND })
+  @ApiUnauthorizedResponse({ description: UNAUTHORIZED })
+  transcribe(
+    @CurrentUser() user: AuthUser,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ): Promise<RecordingTranscriptionStatusDto> {
+    return this.transcription.request(user.id, id);
+  }
+
+  @Get(':id/transcription-status')
+  @ApiOperation({
+    summary: 'Статус транскрипции',
+    description: 'Те же права, что у просмотра записи.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid', description: 'id записи' })
+  @ApiOkResponse({ type: RecordingTranscriptionStatusDto })
+  @ApiNotFoundResponse({
+    description: `${NOT_FOUND}, либо транскрипция ещё не запускалась`,
+  })
+  @ApiUnauthorizedResponse({ description: UNAUTHORIZED })
+  transcriptionStatus(
+    @CurrentUser() user: AuthUser,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ): Promise<RecordingTranscriptionStatusDto> {
+    return this.transcription.status(user.id, id);
+  }
+
+  @Get(':id/transcript')
+  @ApiOperation({
+    summary: 'Текст транскрипции',
+    description:
+      'Те же права, что у просмотра записи. Время сегмента считается от начала аудиофайла участника, ' +
+      'а не от общего MP4. Имя участника берётся из conference_participants.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid', description: 'id записи' })
+  @ApiOkResponse({ type: RecordingTranscriptDto })
+  @ApiNotFoundResponse({
+    description: `${NOT_FOUND}, либо транскрипция ещё не запускалась`,
+  })
+  @ApiUnauthorizedResponse({ description: UNAUTHORIZED })
+  transcript(
+    @CurrentUser() user: AuthUser,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ): Promise<RecordingTranscriptDto> {
+    return this.transcription.transcript(user.id, id);
   }
 
   @Patch(':id')
