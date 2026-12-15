@@ -381,7 +381,7 @@ function sendHtml(reply: FastifyReply, html: string, status = 200): void {
     .header('X-Frame-Options', 'DENY')
     .header(
       'Content-Security-Policy',
-      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
     )
     .header('X-Content-Type-Options', 'nosniff')
     .send(html);
@@ -398,7 +398,7 @@ const AUTHORIZE_FIELDS = [
   'resource',
 ] as const;
 
-/** Query остаётся для клиентов, которые шлют параметры в адресе. Форма кладёт их в тело: Chrome блокирует form-action с query. */
+/** Query остаётся для клиентов, которые шлют параметры в адресе. Форма кладёт их в тело. */
 function authorizeFields(
   query: Record<string, unknown>,
   body: Record<string, unknown>,
