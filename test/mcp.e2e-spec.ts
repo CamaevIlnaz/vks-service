@@ -111,11 +111,32 @@ async function issueToken(email: string, scope: string) {
 
   expect(login.statusCode).toBe(302);
   const browser = cookieValue(login, 'mcp_browser');
-  const consent = await app.inject({
-    method: 'POST',
+  const consentPage = await app.inject({
+    method: 'GET',
     url: `/oauth/authorize?${query.toString()}`,
     cookies: { mcp_browser: browser },
-    payload: { decision: 'allow' },
+  });
+
+  expect(consentPage.statusCode).toBe(200);
+  expect(consentPage.body).toContain('action="/oauth/authorize"');
+  expect(consentPage.body).not.toContain('action="/oauth/authorize?');
+
+  const consent = await app.inject({
+    method: 'POST',
+    url: '/oauth/authorize',
+    cookies: { mcp_browser: browser },
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    payload: new URLSearchParams({
+      decision: 'allow',
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      scope,
+      state: 'e2e-state',
+      resource,
+    }).toString(),
   });
 
   expect(consent.statusCode).toBe(302);

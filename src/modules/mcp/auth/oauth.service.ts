@@ -40,7 +40,7 @@ export type AuthorizeView =
       kind: 'consent';
       clientName: string;
       scopes: string[];
-      action: string;
+      fields: Record<string, string>;
     };
 
 export interface TokenResponse {
@@ -153,7 +153,16 @@ export class OauthService {
       kind: 'consent',
       clientName: client.name,
       scopes: request.scopes,
-      action: returnTo,
+      fields: {
+        response_type: 'code',
+        client_id: request.clientId,
+        redirect_uri: request.redirectUri,
+        code_challenge: request.codeChallenge,
+        code_challenge_method: 'S256',
+        scope: request.scopes.join(' '),
+        resource: request.resource,
+        ...(request.state ? { state: request.state } : {}),
+      },
     };
   }
 

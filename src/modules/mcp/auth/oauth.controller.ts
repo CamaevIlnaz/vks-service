@@ -63,9 +63,9 @@ export class OauthController {
       sendHtml(
         reply,
         consentPage({
-          action: view.action,
           clientName: view.clientName,
           scopes: view.scopes,
+          fields: view.fields,
         }),
       );
     } catch (error) {
@@ -94,7 +94,7 @@ export class OauthController {
 
     try {
       const location = await this.oauth.completeAuthorize(
-        query,
+        authorizeFields(query, body),
         userId,
         text(body.decision),
       );
@@ -381,10 +381,39 @@ function sendHtml(reply: FastifyReply, html: string, status = 200): void {
     .header('X-Frame-Options', 'DENY')
     .header(
       'Content-Security-Policy',
-      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
     )
     .header('X-Content-Type-Options', 'nosniff')
     .send(html);
+}
+
+const AUTHORIZE_FIELDS = [
+  'response_type',
+  'client_id',
+  'redirect_uri',
+  'code_challenge',
+  'code_challenge_method',
+  'scope',
+  'state',
+  'resource',
+] as const;
+
+/** Query остаётся для клиентов, которые шлют параметры в адресе. Форма кладёт их в тело: Chrome блокирует form-action с query. */
+function authorizeFields(
+  query: Record<string, unknown>,
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+
+  for (const key of AUTHORIZE_FIELDS) {
+    const value = text(query[key]) ?? text(body[key]);
+
+    if (value) {
+      fields[key] = value;
+    }
+  }
+
+  return fields;
 }
 
 function text(value: unknown): string | undefined {
