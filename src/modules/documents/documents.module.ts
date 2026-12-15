@@ -48,6 +48,6 @@ import { DocumentsService } from './documents.service.js';
     CollaborationStorageService,
     CollaborationService,
   ],
-  exports: [CollaborationService],
+  exports: [DocumentsService, CollaborationService],
 })
 export class DocumentsModule {}

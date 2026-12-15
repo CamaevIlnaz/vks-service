@@ -101,6 +101,25 @@ export class AuthService implements OnModuleInit {
     return this.startSession(user, meta);
   }
 
+  /** Проверяет email и пароль существующей учётной записи и не открывает сессию приложения. */
+  async verifyCredentials(email: string, password: string): Promise<User> {
+    const user = await this.usersService.findByEmail(email);
+    const passwordValid = await argon2.verify(
+      user?.passwordHash ?? this.dummyPasswordHash,
+      password,
+    );
+
+    if (!user || !passwordValid) {
+      throw new UnauthorizedException('Неверный email или пароль');
+    }
+
+    if (user.status !== UserStatus.ACTIVE) {
+      throw new ForbiddenException('Учётная запись заблокирована');
+    }
+
+    return user;
+  }
+
   async refresh(refreshToken: string, meta: ClientMeta): Promise<IssuedTokens> {
     const rotated = await this.sessionsService.rotate(refreshToken, meta);
 

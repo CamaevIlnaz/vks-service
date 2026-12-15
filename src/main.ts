@@ -30,7 +30,7 @@ async function bootstrap(): Promise<void> {
   const swaggerConfig = new DocumentBuilder()
     .setTitle('VKS Service')
     .setDescription(
-      'События конференции — Socket.IO, namespace `/conferences`: [WebSocket](/websocket-docs/). Совместное редактирование документов — [Hocuspocus](/hocuspocus-docs/).',
+      'События конференции — Socket.IO, namespace `/conferences`: [WebSocket](/websocket-docs/). Совместное редактирование документов — [Hocuspocus](/hocuspocus-docs/). MCP для внешних AI-клиентов: POST /mcp, подключение описано в docs/mcp.md.',
     )
     .setVersion('1.0')
     .addBearerAuth()

@@ -1,4 +1,6 @@
 import {
+  BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -209,6 +211,256 @@ export class RecordingTranscriptionService {
       status: row.status,
       duration: videoDurationMs(recording?.duration ?? null),
       segments,
+    };
+  }
+
+  async listForUser(
+    userId: number,
+    query: {
+      page: number;
+      limit: number;
+      recordingId?: string;
+      status?: RecordingTranscriptionStatus;
+    },
+  ) {
+    const limit = clampLimit(query.limit);
+    const page = Math.max(query.page, 1);
+    const where: Prisma.RecordingTranscriptionWhereInput = {
+      recording: this.visibleRecordingWhere(userId, query.recordingId),
+      ...(query.status ? { status: query.status } : {}),
+    };
+    const [total, rows] = await this.prisma.$transaction([
+      this.prisma.recordingTranscription.count({ where }),
+      this.prisma.recordingTranscription.findMany({
+        where,
+        include: {
+          recording: {
+            select: {
+              id: true,
+              title: true,
+              roomId: true,
+              room: { select: { name: true } },
+            },
+          },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+    ]);
+
+    return {
+      items: rows.map((row) => ({
+        recordingId: row.recordingId,
+        recordingTitle: row.recording.title,
+        roomId: row.recording.roomId,
+        roomName: row.recording.room.name,
+        status: row.status,
+        errorMessage: row.errorMessage,
+        createdAt: row.createdAt,
+        completedAt: row.completedAt,
+      })),
+      total,
+      page,
+      limit,
+    };
+  }
+
+  async listSegments(
+    userId: number,
+    recordingId: string,
+    page: number,
+    limit: number,
+  ) {
+    await this.recordings.assertCanView(userId, recordingId);
+    await this.requireRow(recordingId);
+    const take = clampLimit(limit);
+    const currentPage = Math.max(page, 1);
+    const where = { recordingId };
+    const [total, rows] = await this.prisma.$transaction([
+      this.prisma.recordingTranscriptSegment.count({ where }),
+      this.prisma.recordingTranscriptSegment.findMany({
+        where,
+        include: {
+          participant: {
+            include: { user: { select: { name: true, avatarUrl: true } } },
+          },
+        },
+        orderBy: [{ startTime: 'asc' }, { id: 'asc' }],
+        skip: (currentPage - 1) * take,
+        take,
+      }),
+    ]);
+
+    return {
+      recordingId,
+      items: rows.map((segment) => toEditableSegment(segment)),
+      total,
+      page: currentPage,
+      limit: take,
+    };
+  }
+
+  /**
+   * Исправляет текст реплики. Участник, дорожка и метки времени не меняются.
+   * Распознавание повторно не запускается.
+   */
+  async updateSegment(
+    userId: number,
+    recordingId: string,
+    segmentId: string,
+    text: string,
+  ) {
+    await this.recordings.assertCanManage(
+      userId,
+      recordingId,
+      'Исправлять расшифровку может создатель записи или владелец комнаты',
+    );
+    const segment = await this.prisma.recordingTranscriptSegment.findFirst({
+      where: { id: segmentId, recordingId },
+      include: {
+        participant: {
+          include: { user: { select: { name: true, avatarUrl: true } } },
+        },
+      },
+    });
+
+    if (!segment) {
+      throw new NotFoundException('Реплика не найдена');
+    }
+
+    const updated = await this.prisma.recordingTranscriptSegment.update({
+      where: { id: segmentId },
+      data: { text },
+      include: {
+        participant: {
+          include: { user: { select: { name: true, avatarUrl: true } } },
+        },
+      },
+    });
+
+    return toEditableSegment(updated);
+  }
+
+  /** Удаляет одну ошибочную реплику и не ставит запись в очередь заново. */
+  async deleteSegment(
+    userId: number,
+    recordingId: string,
+    segmentId: string,
+  ): Promise<void> {
+    await this.recordings.assertCanManage(
+      userId,
+      recordingId,
+      'Удалять реплику может создатель записи или владелец комнаты',
+    );
+    const removed = await this.prisma.recordingTranscriptSegment.deleteMany({
+      where: { id: segmentId, recordingId },
+    });
+
+    if (removed.count === 0) {
+      throw new NotFoundException('Реплика не найдена');
+    }
+  }
+
+  /** Удаляет расшифровку и её реплики. Файл записи остаётся. */
+  async deleteTranscription(
+    userId: number,
+    recordingId: string,
+  ): Promise<void> {
+    await this.recordings.assertCanManage(
+      userId,
+      recordingId,
+      'Удалять расшифровку может создатель записи или владелец комнаты',
+    );
+    const row = await this.requireRow(recordingId);
+
+    if (
+      row.status === RecordingTranscriptionStatus.PENDING ||
+      row.status === RecordingTranscriptionStatus.PROCESSING
+    ) {
+      throw new ConflictException(
+        'Нельзя удалить расшифровку, пока распознавание не завершилось',
+      );
+    }
+
+    await this.prisma.$transaction([
+      this.prisma.recordingTranscriptSegment.deleteMany({
+        where: { recordingId },
+      }),
+      this.prisma.recordingTranscription.delete({ where: { recordingId } }),
+    ]);
+    await this.forgetJob(recordingId);
+  }
+
+  async search(
+    userId: number,
+    query: { text: string; page: number; limit: number; recordingId?: string },
+  ) {
+    const text = query.text.trim();
+
+    if (text.length < 2) {
+      throw new BadRequestException(
+        'Запрос должен содержать хотя бы 2 символа',
+      );
+    }
+
+    const limit = clampLimit(query.limit);
+    const page = Math.max(query.page, 1);
+    const where: Prisma.RecordingTranscriptSegmentWhereInput = {
+      text: { contains: text, mode: 'insensitive' },
+      recording: this.visibleRecordingWhere(userId, query.recordingId),
+    };
+    const [total, rows] = await this.prisma.$transaction([
+      this.prisma.recordingTranscriptSegment.count({ where }),
+      this.prisma.recordingTranscriptSegment.findMany({
+        where,
+        include: {
+          recording: { select: { id: true, title: true } },
+          participant: {
+            include: { user: { select: { name: true, avatarUrl: true } } },
+          },
+        },
+        orderBy: [{ recordingId: 'asc' }, { startTime: 'asc' }, { id: 'asc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+    ]);
+
+    return {
+      items: rows.map((segment) => ({
+        ...toEditableSegment(segment),
+        recordingId: segment.recordingId,
+        recordingTitle: segment.recording.title,
+        text: snippet(segment.text, text),
+      })),
+      total,
+      page,
+      limit,
+    };
+  }
+
+  private visibleRecordingWhere(
+    userId: number,
+    recordingId?: string,
+  ): Prisma.RoomRecordingWhereInput {
+    const now = new Date();
+
+    return {
+      deletedAt: null,
+      ...(recordingId ? { id: recordingId } : {}),
+      room: { deletedAt: null },
+      OR: [
+        { createdById: userId },
+        { room: { ownerId: userId, deletedAt: null } },
+        {
+          shares: {
+            some: {
+              userId,
+              OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+            },
+          },
+        },
+      ],
     };
   }
 
@@ -708,4 +960,54 @@ function clip(message: string): string {
   }
 
   return cleaned.slice(0, 500) || 'Ошибка транскрипции';
+}
+
+const SEGMENT_PAGE_MAX = 50;
+
+function clampLimit(limit: number): number {
+  if (!Number.isInteger(limit) || limit < 1) {
+    return 20;
+  }
+
+  return Math.min(limit, SEGMENT_PAGE_MAX);
+}
+
+function toEditableSegment(segment: {
+  id: string;
+  recordingId: string;
+  participantId: string;
+  startTime: number;
+  endTime: number;
+  videoStartTime: number | null;
+  videoEndTime: number | null;
+  text: string;
+  participant: Parameters<typeof participantDisplayName>[0];
+}) {
+  return {
+    id: segment.id,
+    recordingId: segment.recordingId,
+    participantId: segment.participantId,
+    participantName: participantDisplayName(segment.participant),
+    startTime: segment.startTime,
+    endTime: segment.endTime,
+    videoStartTime: segment.videoStartTime,
+    videoEndTime: segment.videoEndTime,
+    text: segment.text,
+  };
+}
+
+function snippet(text: string, query: string): string {
+  const max = 240;
+
+  if (text.length <= max) {
+    return text;
+  }
+
+  const index = text.toLowerCase().indexOf(query.toLowerCase());
+  const start = Math.max(0, (index < 0 ? 0 : index) - 80);
+  const slice = text.slice(start, start + max);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = start + max < text.length ? '…' : '';
+
+  return `${prefix}${slice}${suffix}`;
 }

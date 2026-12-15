@@ -4,6 +4,7 @@ import {
   OnApplicationShutdown,
   OnModuleDestroy,
   OnModuleInit,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Database } from '@hocuspocus/extension-database';
@@ -12,6 +13,7 @@ import {
   isTransactionOrigin,
   type onStoreDocumentPayload,
 } from '@hocuspocus/server';
+import * as Y from 'yjs';
 import { PrismaService } from '../../../prisma/prisma.service.js';
 import {
   CollaborationAuthService,
@@ -154,6 +156,73 @@ export class CollaborationService
 
   isSealed(conferenceId: string): boolean {
     return this.sealed.has(conferenceId);
+  }
+
+  /**
+   * Текст общего типа `content`. Если документ открыт в Hocuspocus, читается память,
+   * она новее строки в PostgreSQL. Чтение состояние не записывает.
+   */
+  async readText(documentId: string): Promise<string> {
+    const name = documentName(documentId);
+    const loaded = this.server?.hocuspocus.documents.get(name);
+
+    if (loaded) {
+      return loaded.getText('content').toString();
+    }
+
+    const bytes = await this.storage.fetch(name);
+
+    if (!bytes) {
+      return '';
+    }
+
+    const document = new Y.Doc();
+
+    Y.applyUpdate(document, bytes);
+    const text = document.getText('content').toString();
+
+    document.destroy();
+
+    return text;
+  }
+
+  /**
+   * Меняет текст транзакцией Yjs и сохраняет его тем же путём, что и редактор:
+   * прямое подключение Hocuspocus вызывает расширение Database.
+   * `yjsState` вручную через SQL не переписывается.
+   */
+  async replaceText(documentId: string, text: string): Promise<void> {
+    const server = this.server;
+
+    if (!server) {
+      throw new ServiceUnavailableException(
+        'Совместное редактирование недоступно',
+      );
+    }
+
+    const connection = await server.hocuspocus.openDirectConnection(
+      documentName(documentId),
+    );
+
+    try {
+      await connection.transact((document) => {
+        const content = document.getText('content');
+
+        if (content.toString() === text) {
+          return;
+        }
+
+        if (content.length > 0) {
+          content.delete(0, content.length);
+        }
+
+        if (text.length > 0) {
+          content.insert(0, text);
+        }
+      });
+    } finally {
+      await connection.disconnect();
+    }
   }
 
   /**

@@ -42,6 +42,6 @@ import { TokensService } from './tokens.service.js';
     CsrfGuard,
     { provide: APP_GUARD, useClass: JwtAuthGuard },
   ],
-  exports: [SessionsService],
+  exports: [AuthService, SessionsService],
 })
 export class AuthModule {}

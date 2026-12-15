@@ -150,6 +150,24 @@ export class RoomsService {
     return RoomDto.fromEntity(room);
   }
 
+  /** Комната, которой пользователь владеет или в которую его добавили. Чужие комнаты не раскрываются. */
+  async getAccessible(userId: number, id: string): Promise<RoomDto> {
+    const room = await this.prisma.room.findFirst({
+      where: {
+        id,
+        deletedAt: null,
+        OR: [{ ownerId: userId }, { members: { some: { userId } } }],
+      },
+      include: withActiveConference,
+    });
+
+    if (!room) {
+      throw new NotFoundException('Комната не найдена');
+    }
+
+    return RoomDto.fromEntity(room);
+  }
+
   async getPublicBySlug(
     slug: string,
     userId: number | null,

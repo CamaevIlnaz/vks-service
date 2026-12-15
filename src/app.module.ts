@@ -7,10 +7,12 @@ import { collaborationConfig } from './config/collaboration.config.js';
 import { livekitConfig } from './config/livekit.config.js';
 import { mailConfig } from './config/mail.config.js';
 import { recordingsConfig } from './config/recordings.config.js';
+import { mcpConfig } from './config/mcp.config.js';
 import { transcriptionConfig } from './config/transcription.config.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { ConferencesModule } from './modules/conferences/conferences.module.js';
 import { DocumentsModule } from './modules/documents/documents.module.js';
+import { McpModule } from './modules/mcp/mcp.module.js';
 import { MediaModule } from './modules/media/media.module.js';
 import { MeetingsModule } from './modules/meetings/meetings.module.js';
 import { RecordingsModule } from './modules/recordings/recordings.module.js';
@@ -30,6 +32,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
         mailConfig,
         recordingsConfig,
         transcriptionConfig,
+        mcpConfig,
       ],
     }),
     ScheduleModule.forRoot(),
@@ -42,6 +45,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
     ConferencesModule,
     DocumentsModule,
     MediaModule,
+    McpModule,
   ],
 })
 export class AppModule {}

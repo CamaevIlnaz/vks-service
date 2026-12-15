@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -13,6 +14,9 @@ import { CreateDocumentDto } from './dto/create-document.dto.js';
 import { UpdateDocumentDto } from './dto/update-document.dto.js';
 import { CollaborationService } from './collaboration/collaboration.service.js';
 import { emptyYjsState } from './collaboration/yjs-state.js';
+
+export const DOCUMENT_CONTENT_MAX_LENGTH = 100_000;
+export const DOCUMENT_CONTENT_RESPONSE_MAX_LENGTH = 20_000;
 
 @Injectable()
 export class DocumentsService {
@@ -122,6 +126,61 @@ export class DocumentsService {
       where: { id: documentId },
       data: { deletedAt: new Date() },
     });
+  }
+
+  /** Метаданные и актуальный текст. Бинарное состояние Yjs наружу не отдаётся. */
+  async readWithContent(ownerId: number, roomId: string, documentId: string) {
+    const document = await this.getOne(ownerId, roomId, documentId);
+    const text = await this.collaboration.readText(documentId);
+    const truncated = text.length > DOCUMENT_CONTENT_RESPONSE_MAX_LENGTH;
+
+    return {
+      ...document,
+      content: truncated
+        ? text.slice(0, DOCUMENT_CONTENT_RESPONSE_MAX_LENGTH)
+        : text,
+      contentLength: text.length,
+      truncated,
+    };
+  }
+
+  /**
+   * Название меняется существующим переименованием.
+   * Текст применяется транзакцией Yjs, а не заменой `yjsState`.
+   * Содержимое доступно владельцу комнаты: так же, как чтение и удаление документа.
+   */
+  async updateWithContent(
+    userId: number,
+    roomId: string,
+    documentId: string,
+    input: { title?: string; content?: string },
+  ) {
+    if (input.title === undefined && input.content === undefined) {
+      throw new BadRequestException('Не указаны поля для обновления');
+    }
+
+    await this.getOne(userId, roomId, documentId);
+
+    if (
+      input.content !== undefined &&
+      input.content.length > DOCUMENT_CONTENT_MAX_LENGTH
+    ) {
+      throw new BadRequestException(
+        `Текст документа не длиннее ${DOCUMENT_CONTENT_MAX_LENGTH} символов`,
+      );
+    }
+
+    if (input.title !== undefined) {
+      await this.rename({ kind: 'user', userId }, roomId, documentId, {
+        title: input.title,
+      });
+    }
+
+    if (input.content !== undefined) {
+      await this.collaboration.replaceText(documentId, input.content);
+    }
+
+    return this.readWithContent(userId, roomId, documentId);
   }
 
   private async requireOwnedRoom(

@@ -35,11 +35,13 @@
     "@hocuspocus/extension-database": "4.9.0",
     "@hocuspocus/server": "4.9.0",
     "@livekit/protocol": "1.46.6",
+    "@modelcontextprotocol/server": "2.5.0",
     "@nestjs/bullmq": "^12.0.2",
     "@nestjs/common": "12.5.0",
     "@nestjs/config": "12.1.1",
     "@nestjs/core": "12.5.0",
     "@nestjs/jwt": "12.0.5",
+    "@nestjs/mcp": "1.0.0",
     "@nestjs/platform-fastify": "12.5.0",
     "@nestjs/platform-socket.io": "12.5.0",
     "@nestjs/schedule": "12.0.4",
@@ -64,10 +66,12 @@
     "socket.io": "4.8.4",
     "tslib": "2.9.1",
     "y-protocols": "1.0.7",
-    "yjs": "13.6.33"
+    "yjs": "13.6.33",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@hocuspocus/provider": "4.9.0",
+    "@modelcontextprotocol/client": "2.5.0",
     "@nestjs/cli": "12.0.13",
     "@nestjs/schematics": "12.0.13",
     "@nestjs/testing": "12.5.0",

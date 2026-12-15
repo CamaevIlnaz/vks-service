@@ -17,6 +17,12 @@ export class JwtAuthGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
+    // Вызов инструмента MCP авторизует OAuth resource server, а не сессионный JWT.
+    // HTTP и WebSocket остаются на прежней проверке.
+    if (context.getType<string>() === 'mcp') {
+      return true;
+    }
+
     const targets = [context.getHandler(), context.getClass()];
     const isPublic = this.reflector.getAllAndOverride<boolean>(
       IS_PUBLIC_KEY,

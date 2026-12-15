@@ -93,6 +93,11 @@ const transcriptionQueue = {
     RecordingTranscriptionService,
     ...(process.env.VITEST ? [] : [RecordingTranscriptionProcessor]),
   ],
-  exports: [EgressRecordingsService, RecordingAudioService],
+  exports: [
+    EgressRecordingsService,
+    RecordingAudioService,
+    RecordingsService,
+    RecordingTranscriptionService,
+  ],
 })
 export class RecordingsModule {}

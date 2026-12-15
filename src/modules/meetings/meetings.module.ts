@@ -8,5 +8,6 @@ import { MeetingsService } from './meetings.service.js';
   imports: [PrismaModule, RoomAccessModule],
   controllers: [MeetingsController],
   providers: [MeetingsService],
+  exports: [MeetingsService],
 })
 export class MeetingsModule {}

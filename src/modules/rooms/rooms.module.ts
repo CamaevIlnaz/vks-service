@@ -10,5 +10,6 @@ import { RoomsService } from './rooms.service.js';
   imports: [PrismaModule, RoomAccessModule, ConferencesModule, DocumentsModule],
   controllers: [RoomsController],
   providers: [RoomsService],
+  exports: [RoomsService],
 })
 export class RoomsModule {}
