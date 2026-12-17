@@ -1,9 +1,9 @@
 const defaults: Record<string, string> = {
-  SMTP_HOST: 'smtp.yandex.ru',
+  SMTP_HOST: 'smtp.beget.com',
   SMTP_PORT: '465',
-  SMTP_USER: 'user@yandex.ru',
+  SMTP_USER: 'user@example.com',
   SMTP_PASSWORD: 'test-smtp-password',
-  MAIL_FROM: 'user@yandex.ru',
+  MAIL_FROM: 'user@example.com',
   APP_URL: 'http://127.0.0.1:3000',
 };
 

@@ -1,7 +1,5 @@
 import { registerAs } from '@nestjs/config';
 
-const YANDEX_SMTP_HOSTS = new Set(['smtp.yandex.ru', 'smtp.yandex.com']);
-
 function required(name: string): string {
   const value = process.env[name]?.trim();
 
@@ -64,14 +62,18 @@ export const mailConfig = registerAs('mail', () => {
 
   const host = required('SMTP_HOST').toLowerCase();
 
-  if (!YANDEX_SMTP_HOSTS.has(host)) {
-    throw new Error('SMTP_HOST должен быть smtp.yandex.ru или smtp.yandex.com');
+  if (
+    !/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
+      host,
+    )
+  ) {
+    throw new Error(`Некорректное значение SMTP_HOST: ${host}`);
   }
 
   const port = requiredPort('SMTP_PORT');
 
   if (port !== 465 && port !== 587) {
-    throw new Error('SMTP_PORT для Яндекса должен быть 465 или 587');
+    throw new Error('SMTP_PORT должен быть 465 (SSL) или 587 (STARTTLS)');
   }
 
   const user = requiredEmail('SMTP_USER');
@@ -79,7 +81,7 @@ export const mailConfig = registerAs('mail', () => {
 
   if (user.toLowerCase() !== from.toLowerCase()) {
     throw new Error(
-      'MAIL_FROM должен совпадать с SMTP_USER: Яндекс отправляет письма только от этого ящика',
+      'MAIL_FROM должен совпадать с SMTP_USER: письмо уходит только от ящика, под которым выполнена авторизация',
     );
   }
 
