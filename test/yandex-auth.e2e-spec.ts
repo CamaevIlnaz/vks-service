@@ -194,7 +194,7 @@ describe('вход через Яндекс ID', () => {
     );
     expect(location.searchParams.get('response_type')).toBe('code');
     expect(location.searchParams.get('redirect_uri')).toBe(redirectUri);
-    expect(location.searchParams.get('scope')).toBe('login:info,login:email');
+    expect(location.searchParams.get('scope')).toBe('login:info login:email');
     expect(location.searchParams.get('code_challenge_method')).toBe('S256');
     expect(location.searchParams.get('state')).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(location.searchParams.get('code_challenge')).toMatch(
