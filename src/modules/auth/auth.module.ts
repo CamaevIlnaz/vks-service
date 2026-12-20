@@ -14,6 +14,7 @@ import { CsrfGuard } from './guards/csrf.guard.js';
 import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
 import { SessionsService } from './sessions.service.js';
 import { TokensService } from './tokens.service.js';
+import { YandexAuthModule } from './providers/yandex/yandex.module.js';
 
 @Module({
   imports: [
@@ -33,6 +34,7 @@ import { TokensService } from './tokens.service.js';
         verifyOptions: { algorithms: ['HS256'] },
       }),
     }),
+    forwardRef(() => YandexAuthModule),
   ],
   controllers: [AuthController],
   providers: [

@@ -101,6 +101,15 @@ export class AuthService implements OnModuleInit {
     return this.startSession(user, meta);
   }
 
+  /** Открывает обычную сессию приложения для уже проверенного пользователя. */
+  async issueSession(user: User, meta: ClientMeta): Promise<IssuedTokens> {
+    if (user.status !== UserStatus.ACTIVE) {
+      throw new ForbiddenException('Учётная запись заблокирована');
+    }
+
+    return this.startSession(user, meta);
+  }
+
   /** Проверяет email и пароль существующей учётной записи и не открывает сессию приложения. */
   async verifyCredentials(email: string, password: string): Promise<User> {
     const user = await this.usersService.findByEmail(email);

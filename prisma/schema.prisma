@@ -111,6 +111,26 @@ model User {
   mcpAccessTokens         McpAccessToken[]
   mcpPendingActions       McpPendingAction[]
   mcpMediaLinks           McpMediaLink[]
+  oauthAccounts           UserOauthAccount[]
+}
+
+/// Связь пользователя приложения с аккаунтом внешнего провайдера.
+/// Один внешний аккаунт принадлежит только одному пользователю.
+/// Совпадение email само по себе аккаунты не объединяет.
+model UserOauthAccount {
+  id             Int      @id @default(autoincrement())
+  userId         Int
+  provider       String
+  providerUserId String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerUserId])
+  @@unique([userId, provider])
+  @@index([userId])
+  @@map("user_oauth_accounts")
 }
 
 /// id сессии входит в refresh token, поэтому это UUID, а не последовательный Int.
