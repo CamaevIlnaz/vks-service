@@ -10,6 +10,7 @@ import { recordingsConfig } from './config/recordings.config.js';
 import { mcpConfig } from './config/mcp.config.js';
 import { transcriptionConfig } from './config/transcription.config.js';
 import { yandexConfig } from './config/yandex.config.js';
+import { AdminModule } from './modules/admin/admin.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { ConferencesModule } from './modules/conferences/conferences.module.js';
 import { DocumentsModule } from './modules/documents/documents.module.js';
@@ -41,6 +42,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
     PrismaModule,
     UsersModule,
     AuthModule,
+    AdminModule,
     RoomsModule,
     MeetingsModule,
     RecordingsModule,

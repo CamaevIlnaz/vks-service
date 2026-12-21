@@ -114,10 +114,7 @@ export class RoomsService {
   }
 
   async list(userId: number, query: PaginationQueryDto): Promise<RoomListDto> {
-    const where: Prisma.RoomWhereInput = {
-      deletedAt: null,
-      OR: [{ ownerId: userId }, { members: { some: { userId } } }],
-    };
+    const where = this.accessibleRoomsWhere(userId);
     const [total, rooms] = await this.prisma.$transaction([
       this.prisma.room.count({ where }),
       this.prisma.room.findMany({
@@ -131,6 +128,39 @@ export class RoomsService {
 
     return {
       items: rooms.map((room) => RoomDto.fromEntity(room)),
+      total,
+      page: query.page,
+      limit: query.limit,
+    };
+  }
+
+  /**
+   * Комнаты, которыми пользователь владеет или в которые его добавили.
+   * Счётчики считаются одним запросом: участники списка допуска и неудалённые документы.
+   */
+  async listAccessibleWithStats(userId: number, query: PaginationQueryDto) {
+    const where = this.accessibleRoomsWhere(userId);
+    const [total, rooms] = await this.prisma.$transaction([
+      this.prisma.room.count({ where }),
+      this.prisma.room.findMany({
+        where,
+        include: {
+          owner: { select: { id: true, name: true } },
+          _count: {
+            select: {
+              members: true,
+              documents: { where: { deletedAt: null } },
+            },
+          },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        skip: query.skip,
+        take: query.limit,
+      }),
+    ]);
+
+    return {
+      items: rooms,
       total,
       page: query.page,
       limit: query.limit,
@@ -520,6 +550,14 @@ export class RoomsService {
       ],
       conference: result.conference,
       emptied: result.emptied,
+    };
+  }
+
+  /** Свои комнаты и комнаты, в которые пользователя добавили. Удалённые скрыты. */
+  private accessibleRoomsWhere(userId: number): Prisma.RoomWhereInput {
+    return {
+      deletedAt: null,
+      OR: [{ ownerId: userId }, { members: { some: { userId } } }],
     };
   }
 
