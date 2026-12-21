@@ -35,5 +35,6 @@ export const mcpConfig = registerAs('mcp', () => {
     confirmationTtlSeconds: 10 * 60,
     mediaLinkTtlSeconds: 10 * 60,
     browserTtlSeconds: 30 * 60,
+    authorizeRequestTtlSeconds: 10 * 60,
   };
 });

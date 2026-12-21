@@ -1,9 +1,12 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { UserStatus, type User } from '../../../generated/prisma/client.js';
+import { UserStatus } from '../../../generated/prisma/client.js';
 import { PrismaService } from '../../../prisma/prisma.service.js';
-import { AuthService } from '../../auth/auth.service.js';
-import { normalizeEmail } from '../../auth/dto/normalize-email.js';
 import { isUUID } from 'class-validator';
 import { pkceS256, randomToken, sha256 } from '../common/mcp-crypto.js';
 import {
@@ -34,14 +37,13 @@ export interface AuthorizeRequest {
   resource: string;
 }
 
-export type AuthorizeView =
-  | { kind: 'login'; returnTo: string }
-  | {
-      kind: 'consent';
-      clientName: string;
-      scopes: string[];
-      fields: Record<string, string>;
-    };
+export interface OauthRequestView {
+  requestId: string;
+  clientId: string;
+  clientName: string;
+  scopes: string[];
+  expiresAt: string;
+}
 
 export interface TokenResponse {
   access_token: string;
@@ -54,12 +56,10 @@ export interface TokenResponse {
 @Injectable()
 export class OauthService {
   private readonly logger = new Logger(OauthService.name);
-  private readonly loginAttempts = new AttemptWindow(10, 10 * 60_000);
   private readonly tokenAttempts = new AttemptWindow(60, 60_000);
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly authService: AuthService,
     private readonly configService: ConfigService,
   ) {}
 
@@ -133,66 +133,71 @@ export class OauthService {
     };
   }
 
-  async beginAuthorize(
+  async startAuthorize(
     query: Record<string, unknown>,
     userId: number | null,
-    returnTo: string,
-  ): Promise<AuthorizeView> {
+  ): Promise<{ requestId: string; authenticated: boolean }> {
     const request = await this.parseAuthorize(query);
+    const now = new Date();
+    const expiresAt = new Date(
+      now.getTime() +
+        this.configService.getOrThrow<number>(
+          'mcp.authorizeRequestTtlSeconds',
+        ) *
+          1000,
+    );
 
-    if (!userId) {
-      return { kind: 'login', returnTo };
-    }
+    await this.prisma.mcpAuthorizationRequest.deleteMany({
+      where: { expiresAt: { lt: now } },
+    });
+    const stored = await this.prisma.mcpAuthorizationRequest.create({
+      data: {
+        clientId: request.clientId,
+        userId,
+        redirectUri: request.redirectUri,
+        codeChallenge: request.codeChallenge,
+        scopes: request.scopes.join(' '),
+        state: request.state,
+        resource: request.resource,
+        expiresAt,
+      },
+    });
 
+    return { requestId: stored.id, authenticated: userId !== null };
+  }
+
+  frontendContinueUrl(requestId: string, authenticated: boolean): string {
+    const path = authenticated ? '/oauth/consent' : '/login';
+
+    return `${path}?requestId=${encodeURIComponent(requestId)}`;
+  }
+
+  async describeRequest(
+    requestId: string,
+    userId: number,
+  ): Promise<OauthRequestView> {
+    const stored = await this.requireOpenRequest(requestId, userId);
     const client = await this.requireClient(
-      request.clientId,
-      request.redirectUri,
+      stored.clientId,
+      stored.redirectUri,
     );
 
     return {
-      kind: 'consent',
+      requestId: stored.id,
+      clientId: client.id,
       clientName: client.name,
-      scopes: request.scopes,
-      fields: {
-        response_type: 'code',
-        client_id: request.clientId,
-        redirect_uri: request.redirectUri,
-        code_challenge: request.codeChallenge,
-        code_challenge_method: 'S256',
-        scope: request.scopes.join(' '),
-        resource: request.resource,
-        ...(request.state ? { state: request.state } : {}),
-      },
+      scopes: stored.scopes.split(' ').filter(Boolean),
+      expiresAt: stored.expiresAt.toISOString(),
     };
   }
 
-  async completeAuthorize(
-    query: Record<string, unknown>,
-    userId: number,
-    decision: string | undefined,
-  ): Promise<string> {
-    const request = await this.parseAuthorize(query);
+  async approveRequest(requestId: string, userId: number): Promise<string> {
+    const stored = await this.consumeRequest(requestId, userId);
+    const request = this.toAuthorizeRequest(stored);
     const client = await this.requireClient(
       request.clientId,
       request.redirectUri,
     );
-
-    if (decision === 'deny') {
-      return this.errorRedirect(
-        request,
-        'access_denied',
-        'Пользователь отклонил доступ',
-      );
-    }
-
-    if (decision !== 'allow') {
-      throw new OauthException(
-        'invalid_request',
-        'Нет решения пользователя',
-        400,
-      );
-    }
-
     const code = randomToken();
     const expiresAt = new Date(
       Date.now() +
@@ -224,22 +229,14 @@ export class OauthService {
     });
   }
 
-  async login(email: string, password: string, ip: string): Promise<User> {
-    if (!this.loginAttempts.allow(ip)) {
-      throw new OauthException(
-        'temporarily_unavailable',
-        'Слишком много попыток входа',
-        429,
-      );
-    }
+  async denyRequest(requestId: string, userId: number): Promise<string> {
+    const stored = await this.consumeRequest(requestId, userId);
 
-    const normalized = normalizeEmail({ value: email });
-
-    if (typeof normalized !== 'string' || !normalized.includes('@')) {
-      throw new OauthException('invalid_request', 'Некорректный email');
-    }
-
-    return this.authService.verifyCredentials(normalized, password);
+    return this.errorRedirect(
+      this.toAuthorizeRequest(stored),
+      'access_denied',
+      'Пользователь отклонил доступ',
+    );
   }
 
   async token(
@@ -318,7 +315,7 @@ export class OauthService {
         {
           id: grant.clientId,
           name: grant.client.name,
-          scopes: grant.scopes,
+          scopes: grant.scopes.split(' ').filter(Boolean),
           createdAt: grant.createdAt.toISOString(),
         },
       ];
@@ -569,6 +566,109 @@ export class OauthService {
     }
   }
 
+  private async requireOpenRequest(requestId: string, userId: number) {
+    if (!isUUID(requestId)) {
+      throw new NotFoundException('Запрос не найден');
+    }
+
+    const stored = await this.prisma.mcpAuthorizationRequest.findUnique({
+      where: { id: requestId },
+    });
+
+    if (!stored || stored.consumedAt) {
+      throw new NotFoundException('Запрос не найден');
+    }
+
+    if (stored.expiresAt <= new Date()) {
+      throw new BadRequestException('Срок OAuth-запроса истёк');
+    }
+
+    if (stored.userId !== null && stored.userId !== userId) {
+      throw new NotFoundException('Запрос не найден');
+    }
+
+    this.assertStoredRequest(stored);
+
+    if (stored.userId === null) {
+      const bound = await this.prisma.mcpAuthorizationRequest.updateMany({
+        where: {
+          id: stored.id,
+          userId: null,
+          consumedAt: null,
+          expiresAt: { gt: new Date() },
+        },
+        data: { userId },
+      });
+
+      if (bound.count !== 1) {
+        const current = await this.prisma.mcpAuthorizationRequest.findUnique({
+          where: { id: stored.id },
+        });
+
+        if (!current || current.userId !== userId || current.consumedAt) {
+          throw new NotFoundException('Запрос не найден');
+        }
+      }
+    }
+
+    return stored;
+  }
+
+  private async consumeRequest(requestId: string, userId: number) {
+    const stored = await this.requireOpenRequest(requestId, userId);
+    const consumed = await this.prisma.mcpAuthorizationRequest.updateMany({
+      where: {
+        id: stored.id,
+        userId,
+        consumedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      data: { consumedAt: new Date() },
+    });
+
+    if (consumed.count !== 1) {
+      throw new BadRequestException('Запрос уже обработан');
+    }
+
+    return stored;
+  }
+
+  private toAuthorizeRequest(stored: {
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    scopes: string;
+    state: string | null;
+    resource: string;
+  }): AuthorizeRequest {
+    return {
+      clientId: stored.clientId,
+      redirectUri: stored.redirectUri,
+      codeChallenge: stored.codeChallenge,
+      scopes: stored.scopes.split(' ').filter(Boolean) as McpScope[],
+      ...(stored.state ? { state: stored.state } : {}),
+      resource: stored.resource,
+    };
+  }
+
+  private assertStoredRequest(stored: {
+    codeChallenge: string;
+    scopes: string;
+    resource: string;
+  }): void {
+    if (!CHALLENGE_PATTERN.test(stored.codeChallenge)) {
+      throw new BadRequestException('PKCE запроса недействителен');
+    }
+
+    if (!parseScopes(stored.scopes) || stored.scopes.trim().length === 0) {
+      throw new BadRequestException('Разрешения запроса недействительны');
+    }
+
+    if (stored.resource !== this.resource()) {
+      throw new BadRequestException('resource не совпадает с MCP сервером');
+    }
+  }
+
   private async parseAuthorize(
     query: Record<string, unknown>,
   ): Promise<AuthorizeRequest> {
@@ -811,26 +911,6 @@ export function isAllowedRedirectUri(value: string): boolean {
   }
 
   return /^[a-z][a-z0-9+.-]*$/.test(scheme) && url.hostname.length > 0;
-}
-
-export function isSafeReturnTo(value: string): boolean {
-  if (
-    value.length === 0 ||
-    value.length > 4000 ||
-    value.includes('\\') ||
-    value.includes('\n') ||
-    value.includes('\r') ||
-    !value.startsWith('/oauth/') ||
-    value.startsWith('//')
-  ) {
-    return false;
-  }
-
-  return (
-    value.startsWith('/oauth/authorize?') ||
-    value === '/oauth/clients' ||
-    /^\/oauth\/confirm\/[0-9a-f-]{36}$/i.test(value)
-  );
 }
 
 function redirectWith(uri: string, params: Record<string, string>): string {

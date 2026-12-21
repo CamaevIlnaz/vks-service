@@ -106,12 +106,14 @@ model User {
   roomRecordings          RoomRecording[]
   receivedRecordingShares RecordingShare[]        @relation("RecordingShareRecipient")
   grantedRecordingShares  RecordingShare[]        @relation("RecordingShareAuthor")
-  mcpAuthorizationCodes   McpAuthorizationCode[]
-  mcpOAuthGrants          McpOAuthGrant[]
-  mcpAccessTokens         McpAccessToken[]
-  mcpPendingActions       McpPendingAction[]
-  mcpMediaLinks           McpMediaLink[]
-  oauthAccounts           UserOauthAccount[]
+  mcpAuthorizationCodes    McpAuthorizationCode[]
+  mcpAuthorizationRequests McpAuthorizationRequest[]
+  mcpOAuthGrants           McpOAuthGrant[]
+  mcpAccessTokens          McpAccessToken[]
+  mcpPendingActions        McpPendingAction[]
+  mcpMediaLinks            McpMediaLink[]
+  mcpBrowserSessions       McpBrowserSession[]
+  oauthAccounts            UserOauthAccount[]
 }
 
 /// Связь пользователя приложения с аккаунтом внешнего провайдера.
@@ -520,12 +522,51 @@ model McpOAuthClient {
   revokedAt    DateTime?
   createdAt    DateTime  @default(now())
 
-  codes         McpAuthorizationCode[]
-  grants        McpOAuthGrant[]
-  accessTokens  McpAccessToken[]
-  pendingActions McpPendingAction[]
+  codes                  McpAuthorizationCode[]
+  authorizationRequests  McpAuthorizationRequest[]
+  grants                 McpOAuthGrant[]
+  accessTokens           McpAccessToken[]
+  pendingActions         McpPendingAction[]
 
   @@map("mcp_oauth_clients")
+}
+
+/// Браузерная сессия для продолжения OAuth после входа на сайте. В cookie только случайный токен.
+model McpBrowserSession {
+  id        String    @id @default(uuid()) @db.Uuid
+  tokenHash String    @unique
+  userId    Int
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt, expiresAt])
+  @@index([expiresAt])
+  @@map("mcp_browser_sessions")
+}
+
+/// Незавершённый OAuth-запрос MCP-клиента. Frontend видит только id, параметры хранятся на сервере.
+model McpAuthorizationRequest {
+  id            String    @id @default(uuid()) @db.Uuid
+  clientId      String    @db.Uuid
+  userId        Int?
+  redirectUri   String
+  codeChallenge String
+  scopes        String
+  state         String?
+  resource      String
+  expiresAt     DateTime
+  consumedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  client McpOAuthClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  user   User?          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("mcp_authorization_requests")
 }
 
 /// Одноразовый authorization code. В базе только SHA-256, срок — несколько минут.

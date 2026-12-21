@@ -18,14 +18,8 @@ import { Public } from '../../auth/decorators/public.decorator.js';
 import { BrowserSessionService } from './browser-session.service.js';
 import { ConfirmationService } from './confirmation.service.js';
 import { OauthException } from './oauth.exception.js';
-import { OauthService, isSafeReturnTo } from './oauth.service.js';
-import {
-  clientsPage,
-  confirmPage,
-  consentPage,
-  loginPage,
-  messagePage,
-} from './oauth.pages.js';
+import { OauthService } from './oauth.service.js';
+import { confirmPage, messagePage } from './oauth.pages.js';
 
 @ApiTags('mcp-oauth')
 @Public()
@@ -38,118 +32,31 @@ export class OauthController {
   ) {}
 
   @Get('authorize')
-  @ApiOperation({ summary: 'Экран согласия OAuth 2.1 для MCP-клиента' })
+  @ApiOperation({
+    summary: 'Старт OAuth 2.1 для MCP-клиента',
+    description:
+      'Проверяет параметры authorize, сохраняет контекст на сервере и перенаправляет на React /login или /oauth/consent с непрозрачным requestId.',
+  })
   async authorize(
     @Query() query: Record<string, unknown>,
     @Req() request: FastifyRequest,
     @Res() reply: FastifyReply,
   ): Promise<void> {
-    const returnTo = request.url.split(' ')[0] ?? '/oauth/authorize';
-
     try {
-      const view = await this.oauth.beginAuthorize(
+      const started = await this.oauth.startAuthorize(
         query,
-        this.userId(request),
-        returnTo.startsWith('/oauth/authorize?')
-          ? returnTo
-          : '/oauth/authorize',
+        await this.userId(request),
       );
 
-      if (view.kind === 'login') {
-        sendHtml(reply, loginPage(view.returnTo));
-        return;
-      }
-
-      sendHtml(
-        reply,
-        consentPage({
-          clientName: view.clientName,
-          scopes: view.scopes,
-          fields: view.fields,
-        }),
-      );
-    } catch (error) {
-      this.sendOauthError(reply, error);
-    }
-  }
-
-  @Post('authorize')
-  @ApiOperation({ summary: 'Решение пользователя по доступу MCP-клиента' })
-  async decide(
-    @Query() query: Record<string, unknown>,
-    @Body() body: Record<string, unknown>,
-    @Req() request: FastifyRequest,
-    @Res() reply: FastifyReply,
-  ): Promise<void> {
-    const userId = this.userId(request);
-    const returnTo = request.url;
-
-    if (!userId) {
       reply.redirect(
-        `/oauth/login?return_to=${encodeURIComponent(returnTo)}`,
+        this.oauth.frontendContinueUrl(
+          started.requestId,
+          started.authenticated,
+        ),
         302,
       );
-      return;
-    }
-
-    try {
-      const location = await this.oauth.completeAuthorize(
-        authorizeFields(query, body),
-        userId,
-        text(body.decision),
-      );
-
-      reply.redirect(location, 302);
     } catch (error) {
       this.sendOauthError(reply, error);
-    }
-  }
-
-  @Get('login')
-  @ApiOperation({ summary: 'Вход существующей учётной записью для OAuth MCP' })
-  loginForm(
-    @Query('return_to') returnTo: string | undefined,
-    @Res() reply: FastifyReply,
-  ): void {
-    const target = isSafeReturnTo(returnTo ?? '')
-      ? returnTo!
-      : '/oauth/clients';
-
-    sendHtml(reply, loginPage(target));
-  }
-
-  @Post('login')
-  @ApiOperation({ summary: 'Проверка пароля и вход в браузерный шаг OAuth' })
-  async login(
-    @Body() body: Record<string, unknown>,
-    @Req() request: FastifyRequest,
-    @Res() reply: FastifyReply,
-  ): Promise<void> {
-    const returnTo = text(body.return_to) ?? '';
-    const target = isSafeReturnTo(returnTo) ? returnTo : '/oauth/clients';
-
-    try {
-      const user = await this.oauth.login(
-        text(body.email) ?? '',
-        text(body.password) ?? '',
-        request.ip,
-      );
-
-      reply.setCookie(
-        this.browser.cookieName,
-        this.browser.issue(user.id),
-        this.browser.cookieOptions(),
-      );
-      reply.redirect(target, 302);
-    } catch (error) {
-      const message =
-        error instanceof OauthException
-          ? descriptionOf(error)
-          : error instanceof Error
-            ? error.message
-            : 'Не удалось войти';
-
-      sendHtml(reply, loginPage(target, message));
     }
   }
 
@@ -175,43 +82,6 @@ export class OauthController {
     await this.oauth.revoke(body);
   }
 
-  @Get('clients')
-  @ApiOperation({ summary: 'Список AI-клиентов текущего пользователя' })
-  async clients(
-    @Req() request: FastifyRequest,
-    @Res() reply: FastifyReply,
-  ): Promise<void> {
-    const userId = this.userId(request);
-
-    if (!userId) {
-      reply.redirect('/oauth/login?return_to=%2Foauth%2Fclients', 302);
-      return;
-    }
-
-    sendHtml(reply, clientsPage(await this.oauth.listClients(userId)));
-  }
-
-  @Post('clients/:clientId/revoke')
-  @ApiOperation({ summary: 'Отозвать доступ AI-клиента' })
-  async revokeClient(
-    @Param('clientId') clientId: string,
-    @Req() request: FastifyRequest,
-    @Res() reply: FastifyReply,
-  ): Promise<void> {
-    const userId = this.userId(request);
-
-    if (!userId) {
-      reply.redirect('/oauth/login?return_to=%2Foauth%2Fclients', 302);
-      return;
-    }
-
-    if (isUUID(clientId)) {
-      await this.oauth.revokeClient(userId, clientId);
-    }
-
-    reply.redirect('/oauth/clients', 302);
-  }
-
   @Get('confirm/:id')
   @ApiOperation({
     summary: 'Страница подтверждения разрушительного действия MCP',
@@ -221,7 +91,11 @@ export class OauthController {
     @Req() request: FastifyRequest,
     @Res() reply: FastifyReply,
   ): Promise<void> {
-    const userId = this.requireBrowser(request, reply, `/oauth/confirm/${id}`);
+    const userId = await this.requireBrowser(
+      request,
+      reply,
+      `/oauth/confirm/${id}`,
+    );
 
     if (!userId) {
       return;
@@ -274,7 +148,11 @@ export class OauthController {
     @Req() request: FastifyRequest,
     @Res() reply: FastifyReply,
   ): Promise<void> {
-    const userId = this.requireBrowser(request, reply, `/oauth/confirm/${id}`);
+    const userId = await this.requireBrowser(
+      request,
+      reply,
+      `/oauth/confirm/${id}`,
+    );
 
     if (!userId || !isUUID(id)) {
       if (userId) {
@@ -324,22 +202,19 @@ export class OauthController {
     }
   }
 
-  private userId(request: FastifyRequest): number | null {
+  private userId(request: FastifyRequest): Promise<number | null> {
     return this.browser.read(request.cookies[this.browser.cookieName]);
   }
 
-  private requireBrowser(
+  private async requireBrowser(
     request: FastifyRequest,
     reply: FastifyReply,
     returnTo: string,
-  ): number | null {
-    const userId = this.userId(request);
+  ): Promise<number | null> {
+    const userId = await this.userId(request);
 
     if (!userId) {
-      reply.redirect(
-        `/oauth/login?return_to=${encodeURIComponent(returnTo)}`,
-        302,
-      );
+      reply.redirect(`/login?return_to=${encodeURIComponent(returnTo)}`, 302);
     }
 
     return userId;
@@ -352,10 +227,16 @@ export class OauthController {
     }
 
     const status = error instanceof OauthException ? error.getStatus() : 400;
-    const message =
-      error instanceof Error ? descriptionOf(error) : 'Запрос отклонён';
+    const body =
+      error instanceof OauthException
+        ? error.getResponse()
+        : {
+            error: 'invalid_request',
+            error_description:
+              error instanceof Error ? error.message : 'Запрос отклонён',
+          };
 
-    sendHtml(reply, messagePage('Запрос отклонён', message), status);
+    reply.status(status).header('Cache-Control', 'no-store').send(body);
   }
 }
 
@@ -387,54 +268,8 @@ function sendHtml(reply: FastifyReply, html: string, status = 200): void {
     .send(html);
 }
 
-const AUTHORIZE_FIELDS = [
-  'response_type',
-  'client_id',
-  'redirect_uri',
-  'code_challenge',
-  'code_challenge_method',
-  'scope',
-  'state',
-  'resource',
-] as const;
-
-/** Query остаётся для клиентов, которые шлют параметры в адресе. Форма кладёт их в тело. */
-function authorizeFields(
-  query: Record<string, unknown>,
-  body: Record<string, unknown>,
-): Record<string, unknown> {
-  const fields: Record<string, unknown> = {};
-
-  for (const key of AUTHORIZE_FIELDS) {
-    const value = text(query[key]) ?? text(body[key]);
-
-    if (value) {
-      fields[key] = value;
-    }
-  }
-
-  return fields;
-}
-
 function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0
     ? value.trim()
     : undefined;
-}
-
-function descriptionOf(error: OauthException | Error): string {
-  if (error instanceof OauthException) {
-    const body = error.getResponse();
-
-    if (body && typeof body === 'object' && 'error_description' in body) {
-      const description = (body as { error_description: unknown })
-        .error_description;
-
-      if (typeof description === 'string') {
-        return description;
-      }
-    }
-  }
-
-  return error.message;
 }

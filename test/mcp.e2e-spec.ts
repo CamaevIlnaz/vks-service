@@ -35,6 +35,12 @@ let prisma: PrismaService;
 let prefix: string;
 let resource: string;
 let mcpUrl: string;
+let ipCounter = 0;
+
+function nextIp(): string {
+  ipCounter += 1;
+  return `10.20.${Math.floor(ipCounter / 250)}.${(ipCounter % 250) + 1}`;
+}
 
 function uniqueEmail(): string {
   return `user-${randomUUID()}@${EMAIL_DOMAIN}`;
@@ -64,12 +70,41 @@ async function registerUser(name = 'MCP'): Promise<string> {
   const response = await app.inject({
     method: 'POST',
     url: `/${prefix}/auth/register`,
+    remoteAddress: nextIp(),
     payload: { email, password: PASSWORD, name },
   });
 
   expect(response.statusCode).toBe(201);
 
   return email;
+}
+
+async function loginSite(email: string): Promise<string> {
+  const login = await app.inject({
+    method: 'POST',
+    url: `/${prefix}/auth/login`,
+    remoteAddress: nextIp(),
+    payload: { email, password: PASSWORD },
+  });
+
+  expect(login.statusCode).toBe(200);
+
+  return login.json().accessToken as string;
+}
+
+async function openBrowserSession(accessToken: string): Promise<string> {
+  const session = await app.inject({
+    method: 'POST',
+    url: `/${prefix}/ai-assistants/browser-session`,
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      origin: process.env.APP_URL!,
+    },
+  });
+
+  expect(session.statusCode).toBe(204);
+
+  return cookieValue(session, 'mcp_browser');
 }
 
 async function issueToken(email: string, scope: string) {
@@ -99,52 +134,76 @@ async function issueToken(email: string, scope: string) {
     state: 'e2e-state',
     resource,
   });
-  const login = await app.inject({
-    method: 'POST',
-    url: '/oauth/login',
-    payload: {
-      email,
-      password: PASSWORD,
-      return_to: `/oauth/authorize?${query.toString()}`,
-    },
+  const authorize = await app.inject({
+    method: 'GET',
+    url: `/oauth/authorize?${query.toString()}`,
   });
 
-  expect(login.statusCode).toBe(302);
-  const browser = cookieValue(login, 'mcp_browser');
-  const consentPage = await app.inject({
+  expect(authorize.statusCode).toBe(302);
+  const loginLocation = new URL(
+    authorize.headers.location as string,
+    'http://127.0.0.1',
+  );
+
+  expect(loginLocation.pathname).toBe('/login');
+  const requestId = loginLocation.searchParams.get('requestId');
+
+  expect(requestId).toBeTruthy();
+  expect(authorize.headers.location).not.toContain('code_challenge');
+  expect(authorize.body).not.toContain('<form');
+
+  const accessToken = await loginSite(email);
+  const browser = await openBrowserSession(accessToken);
+  const consent = await app.inject({
     method: 'GET',
     url: `/oauth/authorize?${query.toString()}`,
     cookies: { mcp_browser: browser },
   });
 
-  expect(consentPage.statusCode).toBe(200);
-  expect(consentPage.body).toContain('action="/oauth/authorize"');
-  expect(consentPage.body).not.toContain('action="/oauth/authorize?');
+  expect(consent.statusCode).toBe(302);
+  expect(consent.headers.location).toMatch(/^\/oauth\/consent\?requestId=/);
 
-  const consent = await app.inject({
-    method: 'POST',
-    url: '/oauth/authorize',
-    cookies: { mcp_browser: browser },
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    payload: new URLSearchParams({
-      decision: 'allow',
-      response_type: 'code',
-      client_id: clientId,
-      redirect_uri: REDIRECT,
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      scope,
-      state: 'e2e-state',
-      resource,
-    }).toString(),
+  const described = await app.inject({
+    method: 'GET',
+    url: `/${prefix}/ai-assistants/oauth-requests/${requestId}`,
+    headers: { authorization: `Bearer ${accessToken}` },
   });
 
-  expect(consent.statusCode).toBe(302);
-  const code = new URL(consent.headers.location as string).searchParams.get(
-    'code',
-  );
+  expect(described.statusCode).toBe(200);
+  expect(described.json()).toMatchObject({
+    requestId,
+    clientId,
+    clientName: 'E2E',
+  });
+
+  const approved = await app.inject({
+    method: 'POST',
+    url: `/${prefix}/ai-assistants/oauth-requests/${requestId}/approve`,
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      origin: process.env.APP_URL!,
+    },
+  });
+
+  expect(approved.statusCode).toBe(200);
+  const redirectTo = approved.json().redirectTo as string;
+  const code = new URL(redirectTo).searchParams.get('code');
 
   expect(code).toBeTruthy();
+  expect(new URL(redirectTo).searchParams.get('state')).toBe('e2e-state');
+  expect(redirectTo).not.toContain(accessToken);
+
+  const replay = await app.inject({
+    method: 'POST',
+    url: `/${prefix}/ai-assistants/oauth-requests/${requestId}/approve`,
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      origin: process.env.APP_URL!,
+    },
+  });
+
+  expect(replay.statusCode).toBeGreaterThanOrEqual(400);
+
   const token = await app.inject({
     method: 'POST',
     url: '/oauth/token',
@@ -163,6 +222,7 @@ async function issueToken(email: string, scope: string) {
   return {
     accessToken: token.json().access_token as string,
     refreshToken: token.json().refresh_token as string,
+    siteAccessToken: accessToken,
     browser,
     clientId,
   };
@@ -266,6 +326,15 @@ describe('MCP OAuth и Streamable HTTP', () => {
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none'],
     });
+
+    const loginPage = await app.inject({ method: 'GET', url: '/oauth/login' });
+    const clientsPage = await app.inject({
+      method: 'GET',
+      url: '/oauth/clients',
+    });
+
+    expect(loginPage.statusCode).toBe(404);
+    expect(clientsPage.statusCode).toBe(404);
   });
 
   it('выдаёт персональный токен и выполняет CRUD через официальный клиент', async () => {
@@ -511,5 +580,127 @@ describe('MCP OAuth и Streamable HTTP', () => {
 
     expect(revoked.statusCode).toBe(200);
     await expect(connect(session.accessToken)).rejects.toThrow();
+  });
+
+  it('ведёт список подключённых приложений и отзывает доступ пользователя', async () => {
+    const email = await registerUser('Аккаунт');
+    const otherEmail = await registerUser('Чужой');
+    const session = await issueToken(email, 'rooms:read meetings:write');
+    const otherToken = await loginSite(otherEmail);
+    const listed = await app.inject({
+      method: 'GET',
+      url: `/${prefix}/ai-assistants/clients`,
+      headers: { authorization: `Bearer ${session.siteAccessToken}` },
+    });
+
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json()).toEqual([
+      expect.objectContaining({
+        id: session.clientId,
+        name: 'E2E',
+        scopes: ['rooms:read', 'meetings:write'],
+      }),
+    ]);
+
+    const foreign = await app.inject({
+      method: 'GET',
+      url: `/${prefix}/ai-assistants/clients`,
+      headers: { authorization: `Bearer ${otherToken}` },
+    });
+
+    expect(foreign.json()).toEqual([]);
+
+    const stolen = await app.inject({
+      method: 'POST',
+      url: `/${prefix}/ai-assistants/browser-session`,
+      headers: {
+        authorization: `Bearer ${session.siteAccessToken}`,
+        origin: 'https://evil.example',
+      },
+    });
+
+    expect(stolen.statusCode).toBe(403);
+
+    const revoked = await app.inject({
+      method: 'DELETE',
+      url: `/${prefix}/ai-assistants/clients/${session.clientId}`,
+      headers: {
+        authorization: `Bearer ${session.siteAccessToken}`,
+        origin: process.env.APP_URL!,
+      },
+    });
+    const again = await app.inject({
+      method: 'DELETE',
+      url: `/${prefix}/ai-assistants/clients/${session.clientId}`,
+      headers: {
+        authorization: `Bearer ${session.siteAccessToken}`,
+        origin: process.env.APP_URL!,
+      },
+    });
+
+    expect(revoked.statusCode).toBe(204);
+    expect(again.statusCode).toBe(204);
+    await expect(connect(session.accessToken)).rejects.toThrow();
+
+    const after = await app.inject({
+      method: 'GET',
+      url: `/${prefix}/ai-assistants/clients`,
+      headers: { authorization: `Bearer ${session.siteAccessToken}` },
+    });
+
+    expect(after.json()).toEqual([]);
+  });
+
+  it('не даёт подтвердить чужой OAuth-запрос', async () => {
+    const ownerEmail = await registerUser('Владелец запроса');
+    const otherEmail = await registerUser('Чужой запрос');
+    const registered = await app.inject({
+      method: 'POST',
+      url: '/oauth/register',
+      payload: {
+        client_name: 'E2E',
+        redirect_uris: [REDIRECT],
+      },
+    });
+    const clientId = registered.json().client_id as string;
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const authorize = await app.inject({
+      method: 'GET',
+      url: `/oauth/authorize?${new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: REDIRECT,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'rooms:read',
+        state: 'bind-state',
+        resource,
+      }).toString()}`,
+    });
+    const requestId = new URL(
+      authorize.headers.location as string,
+      'http://127.0.0.1',
+    ).searchParams.get('requestId')!;
+    const ownerToken = await loginSite(ownerEmail);
+    const otherToken = await loginSite(otherEmail);
+    const described = await app.inject({
+      method: 'GET',
+      url: `/${prefix}/ai-assistants/oauth-requests/${requestId}`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+
+    expect(described.statusCode).toBe(200);
+
+    const stolen = await app.inject({
+      method: 'POST',
+      url: `/${prefix}/ai-assistants/oauth-requests/${requestId}/approve`,
+      headers: {
+        authorization: `Bearer ${otherToken}`,
+        origin: process.env.APP_URL!,
+      },
+    });
+
+    expect(stolen.statusCode).toBe(404);
   });
 });

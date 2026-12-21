@@ -1,5 +1,3 @@
-import { MCP_SCOPE_LABELS, type McpScope } from '../common/mcp-scopes.js';
-
 export function escapeHtml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -7,12 +5,6 @@ export function escapeHtml(value: string): string {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
-}
-
-export function scopeLabel(scope: string): string {
-  return scope in MCP_SCOPE_LABELS
-    ? MCP_SCOPE_LABELS[scope as McpScope]
-    : scope;
 }
 
 export function page(title: string, body: string): string {
@@ -186,65 +178,6 @@ export function page(title: string, body: string): string {
 </html>`;
 }
 
-export function loginPage(returnTo: string, error?: string): string {
-  return page(
-    'Вход',
-    `${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
-    <form method="post" action="/oauth/login">
-      <input type="hidden" name="return_to" value="${escapeHtml(returnTo)}">
-      <label for="email">Почта</label>
-      <input id="email" name="email" type="email" autocomplete="username" placeholder="name@company.ru" required maxlength="254">
-      <label for="password">Пароль</label>
-      <div class="password">
-        <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128">
-        <button type="button" class="eye" data-reveal="password" aria-label="Показать пароль">
-          <svg class="open" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-            <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/>
-            <circle cx="12" cy="12" r="3"/>
-          </svg>
-          <svg class="shut" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-            <path d="M3 3l18 18"/>
-            <path d="M10.6 6.2A10.7 10.7 0 0 1 12 6c6.5 0 10 6 10 6a18.4 18.4 0 0 1-4.1 4.6"/>
-            <path d="M6.1 6.7C3.5 8.6 2 12 2 12s3.5 7 10 7a10.8 10.8 0 0 0 4.1-.8"/>
-            <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>
-          </svg>
-        </button>
-      </div>
-      <button class="primary" type="submit">Войти</button>
-    </form>`,
-  );
-}
-
-export function consentPage(input: {
-  clientName: string;
-  scopes: string[];
-  fields: Record<string, string>;
-}): string {
-  const items = input.scopes
-    .map(
-      (scope) =>
-        `<li>${escapeHtml(scopeLabel(scope))} <span class="code">${escapeHtml(scope)}</span></li>`,
-    )
-    .join('');
-  const hidden = Object.entries(input.fields)
-    .map(
-      ([name, value]) =>
-        `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`,
-    )
-    .join('');
-
-  return page(
-    'Доступ для AI-клиента',
-    `<p>Клиент <strong>${escapeHtml(input.clientName)}</strong> запрашивает доступ к вашему аккаунту VKS.</p>
-    <ul class="scopes">${items}</ul>
-    <form method="post" action="/oauth/authorize">
-      ${hidden}
-      <button class="primary" type="submit" name="decision" value="allow">Разрешить</button>
-      <button class="secondary" type="submit" name="decision" value="deny">Отклонить</button>
-    </form>`,
-  );
-}
-
 export function confirmPage(input: {
   summary: string;
   expiresAt: string;
@@ -263,29 +196,4 @@ export function confirmPage(input: {
 
 export function messagePage(title: string, message: string): string {
   return page(title, `<p>${escapeHtml(message)}</p>`);
-}
-
-export function clientsPage(
-  clients: { id: string; name: string; scopes: string; createdAt: string }[],
-): string {
-  const rows =
-    clients.length === 0
-      ? '<p>Подключённых AI-клиентов нет.</p>'
-      : clients
-          .map(
-            (client) => `<li>
-              <strong>${escapeHtml(client.name)}</strong>
-              <div class="muted">${escapeHtml(client.scopes)}</div>
-              <div class="muted">с ${escapeHtml(client.createdAt)}</div>
-              <form method="post" action="/oauth/clients/${escapeHtml(client.id)}/revoke">
-                <button class="secondary" type="submit">Отозвать доступ</button>
-              </form>
-            </li>`,
-          )
-          .join('');
-
-  return page(
-    'AI-клиенты',
-    `<p>Здесь можно отозвать доступ приложения, которому вы разрешили MCP.</p><ul class="clients">${rows}</ul>`,
-  );
 }
